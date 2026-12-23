@@ -1,0 +1,7 @@
+configuration:
+  codigo:
+    name: Código de ligação
+    description: Linha criada no HA Manager. Serve uma vez, durante 15 minutos. Cole-a completa, guarde e reinicie a app.
+  manter_ha_mcp_desligado:
+    name: Manter o HA-MCP desligado
+    description: Desliga o HA-MCP sempre que não há uma sessão aprovada pelo cliente. Desactive só se o cliente usar o HA-MCP por conta própria.

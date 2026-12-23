@@ -1,0 +1,7 @@
+configuration:
+  codigo:
+    name: Connection code
+    description: Line created in HA Manager. It works once, for 15 minutes. Paste all of it, save and restart the app.
+  manter_ha_mcp_desligado:
+    name: Keep HA-MCP off
+    description: Turns HA-MCP off whenever there is no session approved by the client. Turn this off only if the client uses HA-MCP on their own.
