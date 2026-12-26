@@ -17,6 +17,7 @@ import ssl
 import struct
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import aiohttp
@@ -24,9 +25,11 @@ from aiohttp import web
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from devices import devices, ts
 from panel import dur, page
+from zigbee import Zigbee
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 E = os.environ.get
 DATA = Path(E("AGENT_DATA", "/data"))
 SUP = E("AGENT_SUPERVISOR", "http://supervisor")
@@ -94,7 +97,7 @@ class HomeAssistant:
 
     def __init__(self):
         self.http: aiohttp.ClientSession | None = None
-        self.ws, self.n, self.waiting, self.topics, self.version = None, 0, {}, {}, ""
+        self.ws, self.n, self.waiting, self.topics, self.version, self.name = None, 0, {}, {}, "", ""
         self.ready = asyncio.Event()
 
     async def sup(self, method, path, body=None, timeout=60):
@@ -245,7 +248,7 @@ class Door:
 
 # ---------------------------------------------------------------- what HA Manager may ask Home Assistant
 READ = {"get_config", "get_services", "config_entries/get", "recorder/info", "system_log/list", "config/entity_registry/list", "config/device_registry/list", "config/area_registry/list",
-        "device_automation/trigger/list", "automation/config", "search/related", "backup/info", "backup/agents/info", "backup/config/info", "validate_config", "update/release_notes"}
+        "device_automation/trigger/list", "automation/config", "search/related", "backup/info", "backup/agents/info", "backup/config/info", "validate_config", "update/release_notes", "marketplace/info", "repairs/list_issues"}
 SUP_READ = {"/supervisor/info", "/host/info", "/os/info", "/core/info", "/addons"}
 SUP_POST = {"/supervisor/restart", "/host/reboot"}
 SERVICES = {("update", "install"), ("system_log", "clear"), ("homeassistant", "restart")}
@@ -273,6 +276,12 @@ class Agent:
         self.csrf = secrets.token_urlsafe(24)
         self.me = None  # our own user in Home Assistant
         self.mcp_at = 0.0
+        self.z = Zigbee(self.ha, self.z_changed, load, store)
+        self.zsent: dict = {}
+        self.ztell: asyncio.TimerHandle | None = None
+        self.list: tuple = (0.0, [])  # devices for the page and for the checks
+        self.dkeep = load("devices.json", {})
+        self.chk: dict = {"run": False, "t": 0.0, "res": {}}
 
     def save(self):
         store("agent.json", self.st)
@@ -378,6 +387,7 @@ class Agent:
                         raise PermissionError("identidade recusada")
                     log.info("Ligado ao HA Manager")
                     self.diag, self.ws, self.sent, delay = {"i": 4, "bad": None}, ws, {}, 2
+                    self.zsent = {}
                     for item in list(self.st["out"]):
                         await self.push("evt", item)
                     await self.people()
@@ -474,6 +484,104 @@ class Agent:
         self.sent = now
         return {"set": [s for i, s in now.items() if old.get(i) != s], "del": [i for i in old if i not in now]}
 
+    # ---------- devices: what is online, and asking them to answer
+    def z_changed(self):
+        """A device came or went: tell HA Manager within two seconds, once for all of them."""
+        self.list = (0.0, self.list[1])
+        if not self.ztell:
+            self.ztell = asyncio.get_running_loop().call_later(2, self.z_tell)
+
+    def z_tell(self):
+        self.ztell = None
+        self.task(self.push("dev", {}))
+
+    def task(self, co):
+        t = asyncio.create_task(co)
+        self.busy.add(t)
+        t.add_done_callback(self.busy.discard)
+        return t
+
+    async def op_z2m(self, a):
+        """What Zigbee2MQTT says. Only the differences, like the states."""
+        v = self.z.view()
+        if v is None:
+            return None
+        old = {} if a.get("full") else self.zsent
+        near = lambda x, y: y and x["a"] == y["a"] and x["b"] == y["b"] and x["up"] == y["up"] and bool(x["t"]) == bool(y["t"]) and (x["t"] or 0) - (y["t"] or 0) < 60  # noqa: E731
+        new = {i: x for i, x in v["devs"].items() if not near(x, old.get(i))}
+        gone = [i for i in old if i not in v["devs"]]
+        self.zsent = {**{i: x for i, x in old.items() if i in v["devs"]}, **new}
+        return {**v, "devs": new, "gone": gone}
+
+    async def devs(self, age=20):
+        """The same list HA Manager shows, worked out here for the page of the home."""
+        if time.time() - self.list[0] < age:
+            return self.list[1]
+        now = datetime.now(timezone.utc)
+        st, ents, devs, areas, entries = await asyncio.gather(self.ha.call("get_states", 60), *(self.ha.call(k) for k in ("config/entity_registry/list", "config/device_registry/list", "config/area_registry/list", "config_entries/get")))
+        started = min((ts(s["last_changed"]) for s in st), default=now)
+        out, keep = devices(st, ents, devs, areas, entries, self.dkeep, now, self.z.view(), started)
+        if {i: x["since"] for i, x in keep.items()} != {i: x.get("since") for i, x in self.dkeep.items()}:
+            store("devices.json", keep)
+        self.dkeep, self.list = keep, (time.time(), out)
+        return out
+
+    async def op_check(self, a):
+        """Ask devices to answer now. Sleeping devices cannot be asked: they speak when someone presses their button."""
+        if self.chk["run"] and time.time() - self.chk["t"] < 120:
+            raise Failed("Já está a decorrer uma verificação", "changed")
+        ids = a.get("ids")
+        ds = [d for d in await self.devs(0) if ids is None or d["id"] in ids]
+        if not ds:
+            raise Failed("Este equipamento já não existe", "gone")
+        res, ask = {}, []
+        for d in ds:
+            z = self.z.devs.get(d["ieee"]) if d["ieee"] else None
+            if d["sys"]:
+                res[d["id"]] = "sys"
+            elif z and (z["bat"] or not z["ask"]):
+                res[d["id"]] = "wake" if d["s"] == "off" else "sleep"
+            else:
+                res[d["id"]] = "run"
+                ask.append((d, z))
+        self.chk = {"run": bool(ask), "t": time.time(), "res": res}
+        await self.push("chk", {"res": res, "run": bool(ask), "all": ids is None})
+        if ask:
+            self.task(self.check(ask))
+        return {"n": len(ask), "wake": sum(x == "wake" for x in res.values())}
+
+    async def check(self, ask):
+        me = self.chk
+
+        async def one(d, z, wait):
+            await asyncio.sleep(wait)
+            if z:
+                ok = await self.z.ask(d["ieee"])
+            else:
+                e = d["ents"][0]
+                try:
+                    await self.ha.service("homeassistant", "update_entity", {}, {"entity_id": e}, wait=15)
+                except Failed:
+                    pass
+                ok = None
+            me["res"][d["id"]] = "ok" if ok else "no" if ok is False else "read"
+            if len(ask) < 40 or ok is False:
+                await self.push("chk", {"res": {d["id"]: me["res"][d["id"]]}, "run": True})
+        try:
+            # one request every quarter of a second: a Zigbee network is slow and shared
+            await asyncio.gather(*(one(d, z, n * 0.25) for n, (d, z) in enumerate(ask)))
+            await asyncio.sleep(1)
+            now = {d["id"]: d["s"] for d in await self.devs(0)}
+            for i, x in list(me["res"].items()):
+                if x == "read":
+                    me["res"][i] = "ok" if now.get(i) == "ok" else "no"
+        except Failed as e:
+            log.info("Verificação incompleta: %s", e)
+        finally:
+            me["run"] = False
+            await self.push("chk", {"res": me["res"], "run": False})
+            log.info("Equipamentos verificados: %s responderam, %s não", list(me["res"].values()).count("ok"), list(me["res"].values()).count("no"))
+
     async def op_svc(self, a):
         d, s, data, target = str(a["d"]), str(a["s"]), a.get("data") or {}, a.get("target") or {}
         wait = min(float(a.get("wait") or 60), 1900)
@@ -557,8 +665,16 @@ class Agent:
         host = self.st["url"][8:].rsplit(":", 1)[0]
         ports = [int(p) for p in a["ports"]][:12]
         peers = [str(p) for p in a["peers"] if in_net(p) and p != netbird_ip()][:3]
+        async def page():
+            """The sign-in page of HA Manager must not open from a home."""
+            try:
+                async with self.http.get(self.st["url"] + "/", ssl=ssl.create_default_context(cadata=self.st["ca"]), allow_redirects=False, timeout=aiohttp.ClientTimeout(total=10)) as q:
+                    return q.status != 403
+            except (aiohttp.ClientError, OSError, TimeoutError):
+                return False
+        login = await page()
         r = await asyncio.gather(*(through(host, p) for p in ports), *(through(p, q) for p in peers for q in (8123, PORT_HA)))
-        return {"open": [p for p, x in zip(ports, r) if x], "peers": any(r[len(ports):]), "tried": len(peers)}
+        return {"open": [p for p, x in zip(ports, r) if x], "peers": any(r[len(ports):]), "tried": len(peers), "login": login}
 
     # ---------- people of the home
     async def eligible(self):
@@ -627,6 +743,13 @@ class Agent:
                 except Failed as e:
                     log.warning("Aviso não entregue a %s: %s", p, e)
 
+    async def op_mk_accept(self, _):
+        """The Marketplace only updates for a user who accepted its warning. The administrator read it in HA Manager."""
+        if not (await self.ha.call("marketplace/info"))["warning_accepted"]:
+            await self.ha.call("marketplace/warning/accept")
+            log.info("Aviso do Marketplace aceite pelo administrador do HA Manager")
+        return {}
+
     async def op_told(self, a):
         """Fixed texts only: HA Manager cannot write whatever it likes on the client's screen."""
         if a["what"] == "backup":
@@ -641,7 +764,7 @@ class Agent:
 
     # ---------- requests and sessions
     async def op_ask(self, a):
-        q = {"id": str(a["id"])[:60], "kind": a["kind"], "mode": a.get("mode"), "subject": str(a["subject"])[:120], "reason": str(a.get("reason") or "")[:200], "who": str(a["who"])[:100], "minutes": int(a["minutes"]), "ip": str(a.get("ip") or ""), "exp": time.time() + min(max(int(a["ttl"]), 60), 7200)}
+        q = {"id": str(a["id"])[:60], "kind": a["kind"], "mode": a.get("mode"), "subject": str(a["subject"])[:120], "reason": str(a.get("reason") or "")[:200], "who": str(a["who"])[:100], "role": {k: str((a.get("role") or {}).get(k) or "")[:60] for k in ("pt", "en")}, "minutes": int(a["minutes"]), "ip": str(a.get("ip") or ""), "exp": time.time() + min(max(int(a["ttl"]), 60), 7200)}
         if q["kind"] not in ("remote", "claude", "test") or not 1 <= q["minutes"] <= (240 if q["kind"] == "claude" else 1440) or q["kind"] == "claude" and q["mode"] not in ("readonly", "full"):
             raise Failed("Pedido inválido")
         if q["kind"] != "test" and (not in_net(q["ip"]) or not netbird_ip()):
@@ -661,7 +784,7 @@ class Agent:
             t, b = "Pedido de teste da NC Inovar", "Toque em Aceitar para confirmar que recebe os nossos pedidos. Nada é aberto."
         else:
             t = "A NC Inovar pede acesso"
-            b = f"{q['subject']}. {q['reason']}".strip(" .") + f". Pedido por {q['who']}, {dur(q['minutes'])}."
+            b = f"{q['subject']}. {q['reason']}".strip(" .") + f". Pedido por {q['who']}{', ' + q['role']['pt'] if q['role']['pt'] else ''}, {dur(q['minutes'])}."
             if q["kind"] == "claude":
                 b += " Vai ser usado um assistente de IA (Claude)" + (", que pode alterar o sistema." if q["mode"] == "full" else ", só para ver.") + " Dados da sua casa são enviados para esse serviço."
         await self.tell(t, b, actions=[{"action": f"NCI_OK_{q['id']}", "title": "Aceitar", "authenticationRequired": True}, {"action": f"NCI_NO_{q['id']}", "title": "Recusar", "destructive": True}])
@@ -701,7 +824,7 @@ class Agent:
             if self.s:
                 return
             now = time.time()
-            self.st["ses"] = {**{k: q[k] for k in ("id", "kind", "mode", "subject", "who", "ip")}, "start": now, "end": now + minutes * 60, "minutes": minutes, "by": name}
+            self.st["ses"] = {**{k: q[k] for k in ("id", "kind", "mode", "subject", "who", "role", "ip")}, "start": now, "end": now + minutes * 60, "minutes": minutes, "by": name}
             self.save()
             log.info("Sessão aceite por %s, %s", name, dur(minutes))
             await self.event("active", id=q["id"], who=name, auto=auto, minutes=minutes, start=now, end=now + minutes * 60)
@@ -743,6 +866,7 @@ class Agent:
                 await d.close()
             self.st.pop("ses")
             self.st.setdefault("clean", []).append({"id": s["id"], "tmp": s.get("tmp"), "mcp": s["kind"] == "claude", "full": s["mode"] == "full"})
+            self.st["hist"] = ([{"who": s["who"], "role": s.get("role"), "subject": s["subject"], "kind": s["kind"], "t": s["start"], "end": time.time()}] + self.st.get("hist", []))[:10]
             self.save()
             log.info("Sessão terminada %s", why["pt"])
             await self.event("ended", id=s["id"], why=why)
@@ -887,10 +1011,11 @@ class Agent:
     async def on_core(self, up):
         await self.push("core", {"up": up, "ver": self.ha.version})
         if not up:
-            self.load = []
+            self.load, self.z.on = [], False
             return
         try:
             self.me = (await self.ha.call("auth/current_user"))["id"]
+            self.ha.name = (await self.ha.call("get_config")).get("location_name") or ""
         except Failed:
             return
         try:
@@ -907,6 +1032,15 @@ class Agent:
         await self.ha.subscribe(phone, "subscribe_events", event_type="mobile_app_notification_action")
         await self.people()
         self.kick.set()
+        await self.mqtt()
+
+    async def mqtt(self):
+        """Tried again until Home Assistant has MQTT ready. A home without it simply has no Zigbee2MQTT."""
+        try:
+            await self.z.begin()
+            log.info("A ler o estado dos equipamentos no Zigbee2MQTT")
+        except Failed:
+            pass
 
     async def guard(self):
         """Time limits, reminders and leftovers. Works even when HA Manager is unreachable."""
@@ -957,6 +1091,8 @@ class Agent:
             return
         if self.st.get("clean"):
             await self.clean()
+        if n % 8 == 7 and not self.z.on:
+            await self.mqtt()
         if n % 4 == 0:
             await self.people()
             keep = (self.s or {}).get("tmp")
@@ -973,6 +1109,9 @@ class Agent:
                     await self.event("mcp_off")
 
     # ---------- the page of the home
+    def home(self):
+        return str(self.ha.name or "")
+
     async def web(self):
         @web.middleware
         async def ingress_only(req, handler):
@@ -987,15 +1126,29 @@ class Agent:
                 names = await self.eligible()
             except Failed:
                 pass
-            body = page(req.headers.get("Accept-Language", "pt"), self.csrf, uid in self.st["who"], [names[i] for i in self.st["who"] if i in names], self.pending, self.s, self.pre_now(), bool(self.ws), bool(self.st.get("client")), self.diag)
+            devs = None
+            if self.st.get("client") and self.ha.ready.is_set():
+                try:
+                    devs = await asyncio.wait_for(self.devs(4 if self.chk["run"] else 20), 8)
+                except (Failed, TimeoutError):
+                    pass
+            body = page(req.headers.get("Accept-Language", "pt"), self.csrf, uid in self.st["who"], [names[i] for i in self.st["who"] if i in names], self.pending, self.s, self.pre_now(), bool(self.ws), bool(self.st.get("client")), self.diag,
+                        self.home(), netbird_ip(), devs, self.chk, self.st.get("hist", []), "todos" in req.query, VERSION, self.z.view())
             return web.Response(text=body, content_type="text/html", headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"})
 
         async def reply(req):
             f = await req.post()
             uid = req.headers.get("X-Remote-User-Id", "")
-            if not secrets.compare_digest(str(f.get("csrf", "")), self.csrf) or uid not in self.st["who"]:
-                raise web.HTTPForbidden(text="Esta conta não pode responder.")
             act = f.get("do")
+            if not secrets.compare_digest(str(f.get("csrf", "")), self.csrf) or not uid or uid not in self.st["who"] and act != "chk":
+                raise web.HTTPForbidden(text="Esta conta não pode responder.")
+            if act == "chk":  # only asks the devices how they are: anyone who uses this Home Assistant may do it
+                try:
+                    if time.time() - self.chk["t"] > 5:
+                        await self.op_check({"ids": [str(f["dev"])] if f.get("dev") else None})
+                except Failed:
+                    pass
+                raise web.HTTPSeeOther("./?todos=1" if f.get("todos") else "./")
             name = (await self.eligible()).get(uid)
             if not name:
                 raise web.HTTPForbidden()

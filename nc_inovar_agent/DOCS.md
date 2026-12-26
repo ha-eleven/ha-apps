@@ -16,11 +16,22 @@ Quando a NC Inovar precisa de entrar na casa, aparece um pedido. Abra **NC Inova
 
 ## O que a app permite ao HA Manager
 
-**Sempre:** ler o estado do sistema, dos equipamentos e das automações; criar e enviar cópias de segurança encriptadas; instalar actualizações; reiniciar.
+**Sempre:** ler o estado do sistema, dos equipamentos e das automações; perguntar aos equipamentos se respondem; criar e enviar cópias de segurança encriptadas; instalar actualizações; reiniciar.
 
 **Só depois de o cliente aceitar, e até à hora combinada:** abrir o Home Assistant num único computador da NC Inovar, com uma conta temporária; alterar automações; ligar o HA-MCP para um assistente de IA.
 
 Qualquer outro comando é recusado aqui, mesmo que venha do HA Manager.
+
+## Zigbee2MQTT
+
+O agente lê o Zigbee2MQTT através do MQTT do Home Assistant. Não é preciso configurar nada aqui. No Zigbee2MQTT, em **Settings**, convém ter:
+
+- **Availability** activo, para saber quem está online;
+- **Advanced, Last seen** diferente de *disable*, para saber o último contacto.
+
+Só escreve no MQTT para perguntar (`<equipamento>/get`) e, no máximo uma vez por dia, para pedir ao Zigbee2MQTT que repita o que sabe, com a mesma mensagem que o Home Assistant envia quando arranca. Nunca liga nem desliga equipamentos.
+
+Os equipamentos a pilhas estão a dormir e não respondem a perguntas. Depois de trocar a pilha, prima o botão do equipamento: o estado muda sozinho.
 
 ## Portas
 
