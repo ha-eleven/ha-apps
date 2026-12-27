@@ -12,15 +12,26 @@ Liga este Home Assistant ao **NC Inovar - HA Manager**, através do NetBird. A a
 
 ## Para o cliente
 
-Quando a NC Inovar precisa de entrar na casa, aparece um pedido. Abra **NC Inovar** na barra lateral e escolha **Aceitar** ou **Recusar**. Só as pessoas escolhidas podem responder. O acesso termina sozinho à hora indicada e pode ser terminado antes, no mesmo sítio.
+Abra **NC Inovar** na barra lateral.
+
+- **Pedidos.** Quando a NC Inovar precisa de entrar na casa, aparece um pedido. Escolha **Aceitar** ou **Recusar**. O acesso termina sozinho à hora indicada e pode ser terminado antes, no mesmo sítio.
+- **Falar com a NC Inovar.** Qualquer pessoa que abre esta página pode escrever. Cada problema fica num caso, com número.
+- **Apps e integrações** e **Pessoas.** Só o Dono vê estes separadores.
+
+| Papel | Pode |
+|---|---|
+| Dono | Tudo o que está nesta página. Precisa de uma conta de administrador no Home Assistant |
+| Morador | Falar no chat e, se o Dono deixar, aceitar acessos e automações |
 
 ## O que a app permite ao HA Manager
 
 **Sempre:** ler o estado do sistema, dos equipamentos e das automações; perguntar aos equipamentos se respondem; criar e enviar cópias de segurança encriptadas; instalar actualizações; reiniciar.
 
-**Só depois de o cliente aceitar, e até à hora combinada:** abrir o Home Assistant num único computador da NC Inovar, com uma conta temporária; alterar automações.
+**Só depois de o cliente aceitar, e até à hora combinada:** abrir o Home Assistant dentro do HA Manager, com uma conta temporária; alterar automações.
 
 **Só depois de o cliente aceitar cada uma, ou com pré-autorização:** guardar uma automação escrita com um assistente de IA e confirmada pela NC Inovar. As que destrancam, desarmam ou abrem portas perguntam sempre.
+
+**Só depois de um Dono aceitar:** instalar ou apagar uma app, uma extensão do Marketplace ou uma integração; deixar o assistente de IA ligar equipamentos e guardar automações, até uma data.
 
 Qualquer outro comando é recusado aqui, mesmo que venha do HA Manager.
 
@@ -28,7 +39,9 @@ Qualquer outro comando é recusado aqui, mesmo que venha do HA Manager.
 
 A NC Inovar pode pedir autorização para um assistente de IA ver esta casa: equipamentos, estados, automações e registos. O pedido diz por quantos dias e o cliente pode escolher menos. Sem autorização, o assistente só conhece o nome da casa.
 
-O assistente não fala com esta app nem com este Home Assistant. Só escreve propostas no HA Manager. Nada é guardado sem duas confirmações: a da NC Inovar e a do cliente.
+O assistente não fala com esta app nem com este Home Assistant. Por norma, só escreve propostas no HA Manager, e nada é guardado sem duas confirmações: a da NC Inovar e a do cliente.
+
+Se um Dono aceitar a escrita, por 1, 7 ou 30 dias, o assistente pode ligar e desligar equipamentos e guardar automações sem mais perguntas. Nunca destranca, desarma, abre portas, instala, apaga, actualiza ou reinicia. Cada acção aparece nesta página e pode ser desfeita. O Dono pode acabar com a escrita a qualquer momento.
 
 O agente lê cada automação antes de a mostrar. Só aceita acções normais da casa, com os equipamentos escolhidos um a um. Recusa comandos do sistema, pedidos à internet, webhooks e tudo o que não conhece.
 
@@ -45,7 +58,7 @@ Os equipamentos a pilhas estão a dormir e não respondem a perguntas. Depois de
 
 ## Portas
 
-Só abrem no endereço NetBird, só durante uma sessão aprovada e só para o computador que fez o pedido.
+Só abrem no endereço NetBird, só durante uma sessão aprovada e só para o servidor do HA Manager.
 
 | Porta | Uso |
 |---|---|

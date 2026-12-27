@@ -3,6 +3,7 @@
 The same file runs in HA Manager and in the agent of each home. The two check separately: a proposal that breaks a
 rule is refused here, and would be refused again in the home. Only actions on this list exist; anything unknown is refused."""
 import json
+import re
 
 ON = {"turn_on", "turn_off", "toggle"}
 OK = {
@@ -144,6 +145,65 @@ def _call(x, out):
 def soft_cover(facts, cls):
     """Blinds are ordinary. Garage doors, gates and doors open the home. cls: entity -> device class."""
     return [{**f, "hard": any(cls.get(e) in ("garage", "gate", "door", None) for e in f["e"])} if f["d"] == "cover" and f["hard"] else f for f in facts]
+
+
+# What Claude may do at once in a home that gave it read and write access. Nothing here can open the home.
+NOW = {
+    "light": ON, "switch": ON, "input_boolean": ON, "fan": ON | {"set_percentage", "set_preset_mode"}, "humidifier": ON | {"set_humidity"},
+    "climate": {"turn_on", "turn_off", "set_temperature", "set_hvac_mode", "set_preset_mode", "set_fan_mode"}, "cover": {"open_cover", "close_cover", "stop_cover", "set_cover_position"},
+    "media_player": {"turn_on", "turn_off", "media_play", "media_pause", "media_stop", "volume_set", "volume_mute", "select_source"}, "vacuum": {"start", "pause", "stop", "return_to_base"},
+    "scene": {"turn_on"}, "automation": {"turn_on", "turn_off"},
+}
+DATA = {"brightness_pct": (0, 100), "color_temp_kelvin": (1000, 12000), "transition": (0, 60), "percentage": (0, 100), "humidity": (0, 100), "temperature": (5, 80), "position": (0, 100), "volume_level": (0, 1)}
+WORDS = {"hvac_mode", "preset_mode", "fan_mode", "source", "color_name"}
+OPENS = re.compile(r"port[aã]o|port[oõ]es|\bportas?\b|gate\b|\bdoors?\b|garage|fechadura|\block|trinco|intercom|v[ií]deo.?porteiro|alarm|sirene|siren", re.I)
+SAFE_COVER = {"awning", "blind", "curtain", "shade", "shutter", "window"}
+
+
+def direct(d, s, es, data, st):
+    """An order given now by Claude. st: entity -> attributes. Raises Refused when it could open the home or is not on the list."""
+    if s not in NOW.get(d, ()):
+        raise Refused("O Claude não pode fazer isto numa casa. Só liga e desliga equipamentos, cenas e automações. Nunca destranca, desarma nem abre portas.")
+    if not es or len(es) > 30:
+        raise Refused("Escolha entre 1 e 30 equipamentos.")
+    for e in es:
+        if not isinstance(e, str) or e.split(".")[0] != d:
+            raise Refused(f"{d}.{s} não serve para {e}.")
+        if e not in st:
+            raise Refused(f"Este equipamento não existe nesta casa: {e}")
+        a = st[e]
+        n = f"{a.get('friendly_name') or ''} {e.split('.', 1)[1].replace('_', ' ')}"
+        if d == "cover" and a.get("device_class") not in SAFE_COVER:
+            raise Refused(f"“{a.get('friendly_name') or e}” pode ser um portão ou uma porta. Só uma pessoa o pode abrir.")
+        if d in ("switch", "input_boolean", "scene") and OPENS.search(n) or d == "automation" and s == "turn_off" and OPENS.search(n):
+            raise Refused(f"Pelo nome, “{a.get('friendly_name') or e}” pode abrir a casa ou mexer no alarme. Só uma pessoa o pode fazer.")
+        if d == "scene":
+            for m in many(a.get("entity_id")):
+                k = str(m).split(".")[0]
+                if k in ("lock", "alarm_control_panel", "siren", "valve", "script") or k == "cover" and (st.get(m) or {}).get("device_class") not in SAFE_COVER:
+                    raise Refused(f"A cena “{a.get('friendly_name') or e}” mexe numa fechadura, num portão ou no alarme. Só uma pessoa a pode activar.")
+    for k, v in (data or {}).items():
+        lim = DATA.get(k)
+        if not (lim and isinstance(v, (int, float)) and not isinstance(v, bool) and lim[0] <= v <= lim[1] or k in WORDS and isinstance(v, str) and 0 < len(v) <= 80 or k == "is_volume_muted" and isinstance(v, bool)):
+            raise Refused(f"Valor não permitido: {str(k)[:40]}")
+    return {"d": d, "s": s, "e": es, "m": "", "hard": False}
+
+
+def opens(facts, st):
+    """Could any of these actions open the home? Then a person confirms it, whatever Claude may do in this home."""
+    for f in facts:
+        if f["hard"]:
+            return True
+        for e in f["e"]:
+            if f["d"] in ("switch", "input_boolean", "scene", "homeassistant", "input_button", "button", "siren", "valve"):
+                try:
+                    if e.split(".")[0] in ("switch", "input_boolean", "scene"):
+                        direct(e.split(".")[0], "turn_on", [e], {}, st)
+                    elif OPENS.search(f"{(st.get(e) or {}).get('friendly_name') or ''} {e.replace('_', ' ')}"):
+                        return True
+                except Refused:
+                    return True
+    return False
 
 
 def tell(facts, name, en=False):

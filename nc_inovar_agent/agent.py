@@ -25,12 +25,13 @@ from aiohttp import web
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+import catalog
 import rules
 from devices import devices, ts
 from panel import dur, page
 from zigbee import Zigbee
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 E = os.environ.get
 DATA = Path(E("AGENT_DATA", "/data"))
 SUP = E("AGENT_SUPERVISOR", "http://supervisor")
@@ -44,6 +45,9 @@ PAIR = re.compile(r"^NCHA1-(?P<host>(?P<ip>\d{1,3}(?:\.\d{1,3}){3}):(?P<port>\d{
 TMP = "NC Inovar (temporário)"
 log = logging.getLogger("agente")
 T = lambda pt, en: {"pt": pt, "en": en}  # noqa: E731
+OWNER, RESIDENT = T("Dono", "Owner"), T("Morador", "Resident")
+BIG = ("aiw", "inst", "del")  # only an Owner may accept these
+SPENDS = (15, 30, 60, 120, 240, 480, 720, 1440)
 
 
 class Failed(Exception):
@@ -276,6 +280,8 @@ class Agent:
         self.kick = asyncio.Event()
         self.csrf = secrets.token_urlsafe(24)
         self.me = None  # our own user in Home Assistant
+        self.adm: set = set()
+        self.names: dict = {}
         self.saving = asyncio.Lock()
         self.z = Zigbee(self.ha, self.z_changed, load, store)
         self.zsent: dict = {}
@@ -283,6 +289,21 @@ class Agent:
         self.list: tuple = (0.0, [])  # devices for the page and for the checks
         self.dkeep = load("devices.json", {})
         self.chk: dict = {"run": False, "t": 0.0, "res": {}}
+        self.talk = {"view": {"case": None, "past": [], "days": 365}, "pend": [], "seen": {}, **load("support.json", {})}
+        self.did = load("did.json", [])
+        self.job: dict | None = None  # installing or deleting something now
+        self.last: dict | None = None  # how the last one ended
+        self.lists: dict = {}  # what can be installed, kept for a few minutes
+        self.slug = ""
+        self.net: tuple = (0.0, True)
+        self.here: dict = {}  # who has the page open
+        self.wrote: dict = {}
+        self.st["hist"] = [h if "x" in h else {"who": h["who"], "role": h.get("role"), "t": h["end"], "x": {k: h["subject"] + ", " + ((("automação nova", "new automation") if h.get("new") else ("automação alterada", "automation changed"))[k == "en"] if h["kind"] == "save" else dur(max(1, round((h["end"] - h["t"]) / 60)))) for k in ("pt", "en")}} for h in self.st.get("hist", [])]
+
+    def past(self, who, role, pt, en):
+        """One line on the page of the home: who did what."""
+        self.st["hist"] = ([{"who": who, "role": role, "t": time.time(), "x": T(pt, en)}] + self.st["hist"])[:60]
+        self.save()
 
     def save(self):
         store("agent.json", self.st)
@@ -381,12 +402,15 @@ class Agent:
                     nonce = (await ws.receive_json(timeout=15))["nonce"]
                     key = Ed25519PrivateKey.from_private_bytes(base64.b64decode(self.st["key"]))
                     sig = key.sign(f"ncha-v1|{nonce}|{self.st['client']}|{self.st['fp']}".encode())
-                    await ws.send_json({"client": self.st["client"], "sig": base64.b64encode(sig).decode(), "ver": VERSION, "ip": netbird_ip(), "ses": self.s and self.s["id"], "ask": self.pending and self.pending["id"], "clean": [c["id"] for c in self.st.get("clean", [])], "core": self.ha.ready.is_set() and self.ha.version})
+                    await ws.send_json({"client": self.st["client"], "sig": base64.b64encode(sig).decode(), "ver": VERSION, "ip": netbird_ip(), "ses": self.s and self.s["id"], "ask": self.pending and self.pending["id"], "clean": [c["id"] for c in self.st.get("clean", [])], "core": self.ha.ready.is_set() and self.ha.version, "job": self.job and self.job["jid"]})
                     r = await ws.receive_json(timeout=15)
                     if "welcome" not in r:
                         self.diag["bad"] = 3
                         raise PermissionError("identidade recusada")
                     log.info("Ligado ao HA Manager")
+                    if self.st.get("srv") != r.get("srv"):
+                        self.st["srv"] = r.get("srv")
+                        self.save()
                     self.diag, self.ws, self.sent, delay = {"i": 4, "bad": None}, ws, {}, 2
                     self.zsent = {}
                     for item in list(self.st["out"]):
@@ -414,7 +438,7 @@ class Agent:
     async def event(self, kind, **d):
         """Something HA Manager must know. Kept until it confirms."""
         item = {"k": secrets.token_hex(8), "ty": kind, "t": time.time(), **d}
-        self.st["out"] = (self.st["out"] + [item])[-60:]
+        self.st["out"] = (self.st["out"] + [item])[-200:]
         self.save()
         await self.push("evt", item)
 
@@ -680,7 +704,27 @@ class Agent:
     # ---------- people of the home
     async def eligible(self):
         """Real people with an active account. Never us, a temporary account or an NC Inovar account."""
-        return {u["id"]: u["name"] for u in await self.ha.call("config/auth/list") if u["is_active"] and not u["system_generated"] and u["id"] != self.me and u["name"] and not u["name"].lower().startswith("nc inovar")}
+        us = [u for u in await self.ha.call("config/auth/list") if u["is_active"] and not u["system_generated"] and u["id"] != self.me and u["name"] and not u["name"].lower().startswith("nc inovar")]
+        self.adm = {u["id"] for u in us if "system-admin" in u["group_ids"]}
+        self.names = {u["id"]: u["name"] for u in us}
+        if not self.owners():
+            # first time, or the only Owner lost the account: who already accepts requests and administers this Home Assistant, or its first user
+            who = [i for i in self.st["who"] if i in self.adm] or [u["id"] for u in us if u.get("is_owner") and u["id"] in self.adm] or sorted(self.adm)[:1]
+            if who:
+                self.st["own"] = who
+                self.save()
+        return self.names
+
+    def owners(self):
+        """An Owner needs an administrator account in Home Assistant, now and not only when chosen."""
+        return [i for i in self.st.get("own", []) if i in self.adm]
+
+    def may(self):
+        """Who accepts requests: whoever was chosen, and every Owner once somebody was chosen."""
+        return list(dict.fromkeys(self.st["who"] + (self.owners() if self.st["who"] else [])))
+
+    def role(self, uid):
+        return OWNER if uid in self.owners() else RESIDENT
 
     async def phones(self):
         """user id -> notify services of the phones linked to that person."""
@@ -706,23 +750,35 @@ class Agent:
         if gone:
             self.st["who"] = [i for i in self.st["who"] if i in el]
             self.save()
-        await self.push("people", {"people": [{"id": i, "name": n, "phone": bool(ph.get(i))} for i, n in el.items()], "who": self.st["who"], "pre": self.pre_now(), "ai": self.ai_now()})
+        await self.push("people", {"people": [{"id": i, "name": n, "phone": bool(ph.get(i)), "adm": i in self.adm} for i, n in el.items()], "who": self.may(), "own": self.owners(), "pre": self.pre_now(), "ai": self.ai_now()})
 
     async def op_who(self, a):
+        """Roles chosen in HA Manager. The people of the home are told."""
         el, new = await self.eligible(), list(dict.fromkeys(str(i) for i in a["ids"]))
-        if not new or any(i not in el for i in new):
+        own = list(dict.fromkeys(str(i) for i in a["own"])) if a.get("own") else [i for i in self.owners() if i in new] or self.owners()
+        if not new or any(i not in el for i in new + own):
             raise Failed("Escolha só pessoas da casa")
-        old = self.st["who"]
-        self.st["who"] = new
-        if self.st.get("pre") and self.st["pre"]["uid"] not in new:
-            self.st.pop("pre")
-        if self.st.get("ai") and self.st["ai"]["uid"] not in new:
-            self.st.pop("ai")
-        self.save()
-        if old and set(old) != set(new):  # the home is told when this changes
-            await self.tell("Quem pode aceitar pedidos mudou", "A NC Inovar alterou as pessoas que podem aceitar pedidos: " + ", ".join(el[i] for i in new) + ".", sorted(set(old) | set(new)))
+        if any(i not in self.adm for i in own):
+            raise Failed("Um Dono precisa de uma conta de administrador no Home Assistant")
+        if not own:
+            raise Failed("Tem de ficar pelo menos um Dono")
+        old, was = self.may(), self.owners()
+        await self.roles(own, new)
+        if old and (set(old) != set(self.may()) or set(was) != set(own)):
+            await self.tell("Quem pode aceitar pedidos mudou", "A NC Inovar alterou os papéis nesta casa. Donos: " + ", ".join(el[i] for i in own) + ". Podem aceitar pedidos: " + ", ".join(el[i] for i in self.may()) + ".", sorted(set(old) | set(self.may())))
         await self.people()
         return {}
+
+    async def roles(self, own, who):
+        self.st["own"], self.st["who"] = own, list(dict.fromkeys([*own, *who]))
+        if self.st.get("pre") and self.st["pre"]["uid"] not in self.may():
+            self.st.pop("pre")
+        ai = self.st.get("ai")
+        if ai and ai["uid"] not in self.may():
+            self.st.pop("ai")
+        elif ai and ai.get("w") and ai["w"]["uid"] not in own:
+            ai.pop("w")
+        self.save()
 
     def pre_now(self):
         p = self.st.get("pre")
@@ -739,7 +795,18 @@ class Agent:
             self.st.pop("ai")
             self.save()
             a = None
-        return a and {k: a[k] for k in ("by", "until", "days")}
+        w = a and a.get("w")
+        if w and w["until"] <= time.time():
+            a.pop("w")
+            self.save()
+            w = None
+        return a and {**{k: a[k] for k in ("by", "until", "days")}, "w": w and {k: w[k] for k in ("by", "until", "days")}}
+
+    def write(self):
+        """Is Claude allowed to act in this home, right now?"""
+        a = self.ai_now()
+        if not a or not a["w"]:
+            raise Failed("O Dono desta casa não autorizou o Claude a escrever", "read")
 
     async def tell(self, title, body, who=None, actions=None, nid="nc_inovar"):
         try:
@@ -748,10 +815,13 @@ class Agent:
         except Failed as e:
             log.warning("Aviso não entregue: %s", e)
             return
-        for i in who or self.st["who"]:
+        await self.phone(ph, who or self.may(), title, body, actions, nid)
+
+    async def phone(self, ph, who, title, body, actions=None, nid="nc_inovar", url=None):
+        for i in who:
             for p in ph.get(i, []):
                 try:
-                    await self.ha.service("notify", p, {"title": title, "message": body, "data": {"tag": nid, "ttl": 0, "priority": "high", **({"actions": actions} if actions else {})}})
+                    await self.ha.service("notify", p, {"title": title, "message": body, "data": {"tag": nid, "ttl": 0, "priority": "high", **({"actions": actions} if actions else {}), **({"url": url, "clickAction": url} if url else {})}})
                 except Failed as e:
                     log.warning("Aviso não entregue a %s: %s", p, e)
 
@@ -774,27 +844,286 @@ class Agent:
         except Failed:
             pass
 
+    # ---------- talking to NC Inovar. HA Manager keeps the cases; here is a copy, to read them without a connection
+    async def op_support(self, a):
+        cut = lambda m: {"id": str(m["id"])[:40], "k": m["k"] if m["k"] in ("c", "n", "e") else "e", "by": str(m.get("by") or "")[:100], "uid": m.get("uid") and str(m["uid"])[:40], "t": float(m["t"]), "rd": bool(m.get("rd")), "x": {i: str(m["x"][i])[:2000] for i in ("pt", "en")} if isinstance(m["x"], dict) else str(m["x"])[:2000]}  # noqa: E731
+        v, c = a["view"], a["view"].get("case")
+        self.talk["view"] = {"days": int(v["days"]), "case": c and {"n": int(c["n"]), "st": str(c["st"])[:10], "by": c.get("by") and str(c["by"])[:100], "ms": [cut(m) for m in c["ms"][-300:]]},
+                             "past": [{"n": int(x["n"]), "t": float(x["t"]), "s": str(x["s"])[:200], "r": {i: str(x["r"][i])[:1000] for i in ("pt", "en")}, "rec": bool(x.get("rec")), "ms": [cut(m) for m in x["ms"][-300:]]} for x in v["past"][:60]]}
+        have = {m["id"] for x in [self.talk["view"]["case"], *self.talk["view"]["past"]] if x for m in x["ms"]}
+        self.talk["pend"] = [m for m in self.talk["pend"] if m["id"] not in have]
+        store("support.json", self.talk)
+        y = a.get("say")
+        if y:
+            now = time.time()
+            who = {m["uid"] for m in (self.talk["view"]["case"] or (self.talk["view"]["past"] or [{"ms": []}])[0])["ms"] if m.get("uid")} or set(self.may())
+            who = [i for i in who if now - self.here.get(i, 0) > 8]  # not those reading the page at this moment
+            try:
+                await self.phone(await self.phones(), who, f"NC Inovar: {str(y['by'])[:60]}", str(y["x"])[:300], None, "nc_inovar_chat", f"/{self.slug or ''}")
+            except Failed:
+                pass
+        return {}
+
+    async def say(self, uid, name, text):
+        text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]", "", str(text)).strip()[:1000]
+        q = self.wrote[uid] = [t for t in self.wrote.get(uid, []) if time.time() - t < 60]
+        if not text or len(self.talk["pend"]) >= 60:
+            raise Failed("Escreva uma mensagem" if not text else "Há demasiadas mensagens à espera da ligação")
+        if len(q) >= 15:
+            raise Failed("Está a enviar mensagens muito depressa. Espere um minuto.")
+        q.append(time.time())
+        m = {"id": secrets.token_hex(12), "uid": uid, "by": name, "x": text, "t": time.time()}
+        self.talk["pend"].append(m)
+        store("support.json", self.talk)
+        await self.event("msg", id=m["id"], uid=uid, who=name, x=text)
+
+    # ---------- what can be installed, and installing and deleting
+    async def op_cfg(self, a):
+        """What NC Inovar recommends, shown first."""
+        self.st["rec"] = {k: [str(i)[:120] for i in (a["rec"].get(k) or [])[:60]] for k in ("apps", "mkt", "int")}
+        self.save()
+        return {}
+
+    async def kept(self, k, age, make):
+        t, v = self.lists.get(k, (0, None))
+        if v is None or time.time() - t > age:
+            v = await make()
+            self.lists[k] = (time.time(), v)
+        return v
+
+    async def items(self, ty):
+        if ty == "apps":
+            return await self.kept("apps", 240, self.app_items)
+        if ty == "mkt":
+            return await self.kept("mkt", 180, self.mkt_items)
+        if ty == "int":
+            return await self.kept("int", 60, self.int_items)
+        raise Failed("Pedido inválido")
+
+    async def on_int(self):
+        """Config entries and number of devices, by integration."""
+        ent, dev = {}, {}
+        for e in await self.ha.call("config_entries/get"):
+            if e["source"] not in ("system", "ignore"):
+                ent.setdefault(e["domain"], []).append(e["entry_id"])
+        dom = {i: d for d, l in ent.items() for i in l}
+        for d in await self.ha.call("config/device_registry/list"):
+            if d.get("entry_type") != "service":
+                for k in {dom[i] for i in d["config_entries"] if i in dom}:
+                    dev[k] = dev.get(k, 0) + 1
+        return ent, dev
+
+    async def app_items(self):
+        have = (await self.ha.sup("GET", "/addons"))["addons"]
+        out = catalog.apps(await self.ha.sup("GET", "/store", timeout=120), have)
+        _, dev = await self.on_int()
+        state = {x["slug"]: x.get("state") for x in have}
+        for x in out:
+            k = catalog.key(x["n"])
+            x["on"] = state.get(x["id"]) == "started"
+            x["lock"] = x["in"] and (x["id"] == self.slug or x["id"].endswith("nc_inovar_agent") or "netbird" in k)
+            n = dev.get("mqtt", 0) if "mosquitto" in k or "zigbee2mqtt" in k else 0
+            if x["in"] and n:
+                x["dep"] = T(f"Os {n} equipamentos ligados por ela deixam de funcionar no Home Assistant.", f"The {n} devices connected through it stop working in Home Assistant.")
+        return out
+
+    async def mkt_items(self):
+        if "marketplace" not in (await self.ha.call("get_config"))["components"]:
+            return None
+        out = catalog.market(await self.ha.call("marketplace/repositories/list", 60))
+        ent, dev = await self.on_int()
+        for x in out:
+            if not x["in"]:
+                continue
+            if x["cat"] == "ext" and x["dom"] in ent:
+                n = dev.get(x["dom"], 0)
+                x["dep"] = T(f"Esta integração está em uso. {f'Os {n} equipamentos dela deixam' if n else 'O que ela faz deixa'} de funcionar.", f"This integration is in use. {f'Its {n} devices stop' if n else 'What it does stops'} working.")
+            elif x["cat"] == "pai":
+                x["dep"] = T("Os cartões do painel que a usam aparecem com erro.", "The dashboard cards that use it show an error.")
+        return out
+
+    async def int_items(self):
+        ent, dev = await self.on_int()
+        out = catalog.integrations(await self.ha.call("integration/descriptions"), ent, dev)
+        for x in out:
+            if x["in"]:
+                if x["id"] == "mobile_app":
+                    x["dep"] = T("Os telemóveis deixam de receber avisos e pedidos.", "Phones stop receiving notifications and requests.")
+                elif x["nd"]:
+                    x["dep"] = T(f"{x['nd']} equipamentos desta integração deixam de aparecer no Home Assistant." if x["nd"] > 1 else "O equipamento desta integração deixa de aparecer no Home Assistant.", f"{x['nd']} devices of this integration disappear from Home Assistant." if x["nd"] > 1 else "The device of this integration disappears from Home Assistant.")
+        return out
+
+    async def one(self, ty, i):
+        x = next((x for x in await self.items(ty) or [] if x["id"] == i), None)
+        if not x:
+            raise Failed("Já não existe na lista desta casa. Actualize a lista.", "gone")
+        return x
+
+    def fits(self, k, x):
+        if k == "inst" and (x["in"] or not x["ok"]):
+            raise Failed(f"“{x['n']}” já está instalado" if x["in"] else f"“{x['n']}” não funciona neste servidor", "changed")
+        if k == "del" and (not x["in"] or x.get("lock")):
+            raise Failed(f"“{x['n']}” já não está instalado" if not x["in"] else f"“{x['n']}” está protegida: é a ligação à NC Inovar", "changed")
+
+    async def op_cat(self, a):  # also used by the page of the home
+        """One page of what can be installed in this home."""
+        ty = str(a["ty"])
+        if a.get("reload"):
+            self.lists.pop(ty, None)
+            if ty == "apps":
+                try:
+                    await self.ha.sup("POST", "/store/reload", {}, 300)
+                except Failed as e:
+                    log.info("A lista de apps não foi actualizada: %s", e)
+        x = await self.items(ty)
+        rec = (self.st.get("rec") or {}).get(ty, [])
+        if x and a.get("src"):
+            x = [i for i in x if i["src"] == a["src"]]
+        d = {"none": True} if x is None else catalog.pick(x, ty, rec, str(a.get("find") or "")[:60], str(a.get("cat") or ""), "any" if a.get("src") and str(a.get("st") or "all") == "all" else str(a.get("st") or "all"), max(0, int(a.get("off") or 0)), min(max(int(a.get("lim") or 12), 1), 100))
+        return {**d, "job": self.job, "last": self.last, "rst": self.st.get("rst") or []}
+
+    async def op_job(self, a):
+        """Install or delete from HA Manager. Only in a session that a person of the home accepted for this visit."""
+        self.need("remote")
+        if self.s.get("auto"):
+            raise Failed("Esta sessão foi pré-autorizada. Instalar e apagar precisa de uma sessão aceite por uma pessoa, ou do pedido ao Dono.", "session")
+        x = await self.one(str(a["ty"]), str(a["it"]))
+        self.fits(str(a["k"]), x)
+        if a["ty"] == "int" and a["k"] == "inst":
+            raise Failed("As integrações juntam-se na página do Home Assistant")
+        self.begin({"jid": str(a["jid"])[:60], "k": str(a["k"]), "ty": str(a["ty"]), "it": x["id"], "n": x["n"], "who": str(a["who"])[:100], "role": {k: str((a.get("role") or {}).get(k) or "")[:60] for k in ("pt", "en")}, "by": self.s["by"], "home": False})
+        return {}
+
+    STEPS = {("inst", "apps"): 3, ("inst", "mkt"): 2, ("del", "apps"): 3, ("del", "mkt"): 3, ("del", "int"): 3}
+
+    def begin(self, j):
+        if self.job:
+            raise Failed(f"Espere que “{self.job['n']}” acabe", "busy")
+        self.job = {**j, "i": 0, "of": self.STEPS[(j["k"], j["ty"])]}
+        self.last = None
+        self.task(self.run_job(self.job))
+
+    async def step(self, i):
+        self.job["i"] = i
+        await self.push("job", self.job)
+
+    async def run_job(self, j):
+        ok, err, warn = True, None, None
+        log.info("%s “%s”, pedido por %s", "A instalar" if j["k"] == "inst" else "A apagar", j["n"], j["who"])
+        try:
+            await self.step(0)
+            if j["k"] == "inst":
+                warn = await (self.inst_app if j["ty"] == "apps" else self.inst_mkt)(j)
+            else:
+                await self.spare(j)
+                await self.step(1)
+                await self.drop(j)
+                await self.step(2)
+                for _ in range(30):
+                    if self.ha.ready.is_set() and (await self.ha.call("get_config")).get("state") == "RUNNING":
+                        break
+                    await asyncio.sleep(2)
+        except Failed as e:
+            ok, err = False, str(e)[:300]
+        except Exception as e:  # noqa: BLE001
+            log.exception("O trabalho falhou")
+            ok, err = False, f"Erro no agente ({type(e).__name__})"
+        self.job, self.lists = None, {}
+        self.last = {**j, "ok": ok, "err": err, "warn": warn, "t": time.time()}
+        if ok:
+            v = {"inst": ("Instalou", "Installed"), "del": ("Apagou", "Deleted")}[j["k"]]
+            self.past(j["who"], j["role"], f"{v[0]} {j['n']}", f"{v[1]} {j['n']}")
+        else:
+            log.warning("“%s”: %s", j["n"], err)
+        await self.event("app", job=self.last)
+        await self.push("job", {})
+
+    async def spare(self, j):
+        """A copy before deleting: the settings of Home Assistant and, for an app, its data. Stays in this server."""
+        name = f"NC Inovar, antes de apagar {j['n']}"[:90]
+        try:
+            pw = (await self.ha.call("backup/config/info"))["config"]["create_backup"].get("password")
+        except Failed:
+            pw = None
+        try:
+            await self.ha.sup("POST", "/backups/new/partial", {"name": name, "homeassistant": True, "homeassistant_exclude_database": True, **({"addons": [j["it"]]} if j["ty"] == "apps" else {}), **({"password": pw} if pw else {})}, 3600)
+            mine = sorted((b for b in (await self.ha.sup("GET", "/backups"))["backups"] if str(b.get("name", "")).startswith("NC Inovar, antes de apagar ")), key=lambda b: str(b.get("date")), reverse=True)
+            for b in mine[5:]:
+                await self.ha.sup("DELETE", f"/backups/{b['slug']}")
+        except Failed as e:
+            raise Failed(f"A cópia de segurança falhou, por isso nada foi apagado. {e}") from e
+
+    async def inst_app(self, j):
+        await self.ha.sup("POST", f"/store/addons/{j['it']}/install", {}, 3600)
+        await self.step(1)
+        try:
+            await self.ha.sup("POST", f"/addons/{j['it']}/start", {}, 600)
+        except Failed as e:
+            log.info("%s não arrancou: %s", j["n"], e)
+        await self.step(2)
+        for _ in range(20):
+            if (await self.ha.sup("GET", f"/addons/{j['it']}/info")).get("state") == "started":
+                return None
+            await asyncio.sleep(1.5)
+        return T("Ficou instalada, mas ainda não arrancou. Falta configurá-la no Home Assistant.", "It is installed, but it has not started yet. It still has to be set up in Home Assistant.")
+
+    async def inst_mkt(self, j):
+        if not (await self.ha.call("marketplace/info"))["warning_accepted"]:
+            await self.ha.call("marketplace/warning/accept")
+        await self.ha.call("marketplace/repository/install", 900, repository=j["it"])
+        self.lists = {}
+        await self.step(1)
+        x = await self.one("mkt", j["it"])
+        if not x["in"]:
+            raise Failed("O Marketplace não confirmou a instalação")
+        if x["rs"]:
+            self.st["rst"] = [*[n for n in self.st.get("rst") or [] if n != j["n"]], j["n"]]
+            self.save()
+        return None
+
+    async def drop(self, j):
+        if j["ty"] == "apps":
+            await self.ha.sup("POST", f"/addons/{j['it']}/uninstall", {}, 900)
+            return
+        dom = j["it"] if j["ty"] == "int" else (await self.one("mkt", j["it"])).get("dom")
+        for e in (await self.on_int())[0].get(dom, []) if dom else []:
+            await self.ha.core("DELETE", f"/api/config/config_entries/entry/{e}", timeout=120)
+        if j["ty"] == "mkt":
+            await self.ha.call("marketplace/repository/uninstall", 300, repository=j["it"])
+
+    async def restart(self, who, role):
+        c = await self.ha.core("POST", "/api/config/core/check_config", timeout=120)
+        if c.get("result") != "valid":
+            raise Failed("A configuração tem erros e o Home Assistant não voltaria a arrancar. Fale com a NC Inovar.")
+        self.past(who, role, "Reiniciou o Home Assistant", "Restarted Home Assistant")
+        await self.event("rst", who=who)
+        self.task(self.ha.service("homeassistant", "restart", wait=60))
+
     # ---------- requests and sessions
     async def op_ask(self, a):
         q = {"id": str(a["id"])[:60], "kind": a["kind"], "subject": str(a["subject"])[:160], "reason": str(a.get("reason") or "")[:200], "who": str(a["who"])[:100], "role": {k: str((a.get("role") or {}).get(k) or "")[:60] for k in ("pt", "en")}, "minutes": int(a["minutes"]), "ip": str(a.get("ip") or ""), "exp": time.time() + min(max(int(a["ttl"]), 60), 7200)}
         k = q["kind"]
-        if k not in ("remote", "test", "ai", "save") or k == "remote" and not 1 <= q["minutes"] <= 1440:
+        if k not in ("remote", "test", "ai", "save", *BIG) or k == "remote" and not 1 <= q["minutes"] <= 1440:
             raise Failed("Pedido inválido")
         if k == "remote" and (not in_net(q["ip"]) or not netbird_ip()):
             raise Failed("O pedido tem de vir de um computador ligado ao NetBird")
         if k == "save":
             await self.want(q, a)
-        if self.s and not (k == "save" and self.s["kind"] == "remote"):
+        if k in ("inst", "del"):
+            await self.item(q, a)
+        if self.s and k in ("remote", "test"):
             if self.s["id"] == q["id"]:
                 return {}
             raise Failed("Já há uma sessão aberta nesta casa")
-        if not self.st["who"]:
+        if not self.st["who"] or k in BIG and not self.owners():
             raise Failed("Ainda não foi escolhido quem pode aceitar pedidos nesta casa")
+        if k == "aiw" and not self.ai_now():
+            raise Failed("O cliente tem de autorizar primeiro a leitura")
         w = self.pending
         if w and w["exp"] > time.time() and w["id"] != q["id"] and not (k == w["kind"] == "save" and w["aid"] == q["aid"]):
             raise Failed("Já há um pedido à espera da resposta do cliente", "busy")
         p = self.pre_now()
-        if k == "save" and self.s:
+        if k == "save" and self.s and self.s["kind"] == "remote" and not (self.s.get("auto") and any(f["hard"] for f in q["facts"])):
             await self.take(q, self.s["by"], True)
             return {}
         if k == "save" and p and p["save"] and self.ai_now() and not any(f["hard"] for f in q["facts"]):
@@ -807,6 +1136,11 @@ class Agent:
         if k == "ai":
             q["days"] = min(max(int(a["days"]), 1), 90)
             t, b = "Autorizar o assistente de IA (Claude)?", f"A NC Inovar quer usar um assistente de IA para criar automações na sua casa. Ele vê equipamentos, automações e registos. Não vê contactos nem altera nada sozinho. {by}, {q['days']} dias."
+        elif k == "aiw":
+            q["days"] = min(max(int(a["days"]), 1), 30)
+            t, b = "Autorizar o Claude a controlar a casa?", f"Passa a ligar equipamentos e a guardar automações sem perguntar. Nunca destranca, desarma, instala ou apaga. Só um Dono pode aceitar. {by}, {q['days']} dias."
+        elif k in ("inst", "del"):
+            t, b = f"{'Instalar' if k == 'inst' else 'Apagar'} “{q['subject']}”?", f"{(q['x'] or {}).get('pt') or ''}. {(q['dep'] or {}).get('pt') or ''} Só um Dono pode aceitar. {by}.".strip(" .") + "."
         elif k == "save":
             t, b = ("Nova automação" if q["new"] else "Alterar uma automação"), f"“{q['subject']}”: {'; '.join(q['tell']['pt'])}. {by}."[:600]
         elif k == "test":
@@ -814,8 +1148,16 @@ class Agent:
         else:
             t, b = "A NC Inovar pede acesso", f"{q['subject']}. {q['reason']}".strip(" .") + f". {by}, {dur(q['minutes'])}."
         self.pending = q
-        await self.tell(t, b, actions=[{"action": f"NCI_OK_{q['id']}", "title": "Aceitar", "authenticationRequired": True}, {"action": f"NCI_NO_{q['id']}", "title": "Recusar", "destructive": True}])
+        # what stops part of the home, or gives control to Claude, is accepted on the page, where everything is explained
+        act = [{"action": f"NCI_OK_{q['id']}", "title": "Aceitar", "authenticationRequired": True}, {"action": f"NCI_NO_{q['id']}", "title": "Recusar", "destructive": True}]
+        await self.tell(t, b + (" Abra a página NC Inovar para responder." if k in BIG else ""), self.owners() if k in BIG else None, act[k in BIG:])
         return {}
+
+    async def item(self, q, a):
+        """An app, extension or integration that NC Inovar asks to install or delete. What is shown comes from the list of this home."""
+        x = await self.one(str(a["ty"]), str(a["it"]))
+        self.fits(q["kind"], x)
+        q |= {"ty": str(a["ty"]), "it": x["id"], "subject": x["n"], "x": x["x"], "src": x["src"], "dep": x.get("dep") if q["kind"] == "del" else None}
 
     async def want(self, q, a):
         """An automation that somebody at NC Inovar already confirmed. What is shown to the client is worked out here, from the automation itself."""
@@ -835,10 +1177,82 @@ class Agent:
         q["tell"] = {"pt": rules.tell(facts, nm), "en": rules.tell(facts, nm, True)}
 
     async def op_ai_off(self, a):
-        """NC Inovar gives the permission back. Only the home can grant it."""
-        if self.st.pop("ai", None):
+        """NC Inovar gives the permission back, all of it or only the writing. Only the home can grant it."""
+        if a.get("w"):
+            if (self.st.get("ai") or {}).pop("w", None):
+                self.save()
+                await self.people()
+        elif self.st.pop("ai", None):
             self.save()
             await self.people()
+        return {}
+
+    # ---------- Claude acting at once, in a home whose Owner allowed it
+    def note(self, **k):
+        d = {"id": secrets.token_hex(8), "t": time.time(), **k}
+        self.did = ([d] + self.did)[:100]
+        store("did.json", self.did)
+        return d
+
+    async def op_act(self, a):
+        """Turn something on or off now. The rules are checked here too, and the state before is kept to be able to go back."""
+        self.write()
+        d, s, es, data = str(a["d"]), str(a["s"]), [str(e) for e in a["e"]], a.get("data") or {}
+        st = {x["entity_id"]: x for x in await self.ha.call("get_states", 60)}
+        try:
+            f = rules.direct(d, s, es, data, {i: x["attributes"] for i, x in st.items()})
+        except rules.Refused as e:
+            log.warning("Ordem do Claude recusada: %s", e)
+            raise Failed(str(e), "hard") from e
+        nm = lambda e: str(st[e]["attributes"].get("friendly_name") or e)  # noqa: E731
+        was = {e: st[e]["state"] for e in es}
+        await self.ha.service(d, s, data, {"entity_id": es}, 30)
+        x = {k: rules.tell([f], nm, k == "en")[0] for k in ("pt", "en")}
+        back = {e: v for e, v in was.items() if v in ("on", "off") and d in ("light", "switch", "input_boolean", "fan", "automation", "humidifier")}
+        n = self.note(k="dev", x={k: v[:1].upper() + v[1:] for k, v in x.items()}, back=back if len(back) == len(es) else None)
+        await asyncio.sleep(0.6)
+        now = {x["entity_id"]: x["state"] for x in await self.ha.call("get_states", 60)}
+        return {"id": n["id"], "x": n["x"], "undo": bool(n["back"]), "now": {e: now.get(e) for e in es}}
+
+    async def op_aisave(self, a):
+        """An automation written by Claude, saved without asking each time. What could open the home always needs a person."""
+        self.write()
+        q = {"id": "", "who": str(a["who"])[:100], "role": None}
+        await self.want(q, a)
+        st = {x["entity_id"]: x["attributes"] for x in await self.ha.call("get_states", 60)}
+        if rules.opens(q["facts"], st):
+            raise Failed("Esta automação pode abrir a casa ou mexer no alarme. Tem de ser confirmada por uma pessoa.", "hard")
+        async with self.saving:
+            ent = await self.save_one(q)
+        n = self.note(k="auto", x=T(f"{'Guardou a automação' if q['new'] else 'Alterou a automação'} “{q['subject']}”", f"{'Saved the automation' if q['new'] else 'Changed the automation'} “{q['subject']}”"), aid=q["aid"], before=q["before"], after=q["cfg"])
+        return {"id": n["id"], "ent": ent, "x": n["x"], "undo": True}
+
+    async def op_undo(self, a):
+        """Put back what was there before Claude. It can only go back, so it needs no session."""
+        d = next((d for d in self.did if d["id"] == a["id"]), None)
+        if not d or d.get("un") or not (d.get("back") or d["k"] == "auto"):
+            raise Failed("Isto já não se pode desfazer", "gone")
+        if d["k"] == "dev":
+            for v in ("on", "off"):
+                if es := [e for e, x in d["back"].items() if x == v]:
+                    await self.ha.service("homeassistant", "turn_" + v, {}, {"entity_id": es}, 30)
+        else:
+            path = f"/api/config/automation/config/{d['aid']}"
+            try:
+                cur = await self.ha.core("GET", path)
+            except Failed as e:
+                if e.code != "404":
+                    raise
+                cur = None
+            bare = lambda c: {k: v for k, v in (c or {}).items() if k != "id"}  # noqa: E731
+            if cur is None or bare(cur) != bare(d["after"]):
+                raise Failed("Esta automação foi alterada depois. Reponha-a no separador Automações.", "changed")
+            if d["before"] is None:
+                await self.ha.core("DELETE", path)
+            else:
+                await self.ha.core("POST", path, bare(d["before"]))
+        d["un"] = str(a.get("by") or "")[:100] or True
+        store("did.json", self.did)
         return {}
 
     async def take(self, q, name, auto):
@@ -861,7 +1275,7 @@ class Agent:
                     ok = {"ok": False, "err": str(e)[:300], "code": e.code}
                 self.st["todo"].remove(x)
                 if ok["ok"]:
-                    self.st["hist"] = ([{"who": x["who"], "role": x["role"], "subject": x["subject"], "kind": "save", "new": x["new"], "t": time.time(), "end": time.time()}] + self.st.get("hist", []))[:10]
+                    self.past(x["who"], x["role"], f"{x['subject']}, automação {'nova' if x['new'] else 'alterada'}", f"{x['subject']}, {'new automation' if x['new'] else 'automation changed'}")
                 self.save()
                 await self.event("saved", id=x["id"], who=x["by"], auto=x["auto"], **ok)
                 if ok["ok"]:
@@ -912,7 +1326,8 @@ class Agent:
     async def answer(self, uid, ok, qid=None, minutes=None):
         """uid comes from Home Assistant, never from the page. Returns False if this person may not decide."""
         q = self.pending
-        if uid not in self.st["who"]:
+        await self.eligible()
+        if uid not in (self.owners() if q and q["kind"] in BIG else self.may()):
             log.warning("Resposta ignorada: não veio de uma pessoa autorizada")
             return False
         if not q or qid and q["id"] != qid or q["exp"] < time.time():
@@ -931,10 +1346,23 @@ class Agent:
             await self.hush()
             if q["kind"] == "ai":
                 d = min(max(int(minutes or q["days"]), 1), q["days"])
-                self.st["ai"] = {"by": name, "uid": uid, "until": time.time() + d * 86400, "days": d}
-                self.save()
+                self.st["ai"] = {"by": name, "uid": uid, "until": time.time() + d * 86400, "days": d, **({"w": w} if (w := (self.st.get("ai") or {}).get("w")) else {})}
+                self.past(name, self.role(uid), f"Autorizou o Claude a ler, {d} dias", f"Authorised Claude to read, {d} days")
                 await self.event("ai", id=q["id"], who=name, on=True, days=d)
                 await self.people()
+            elif q["kind"] == "aiw":
+                ai = self.ai_now()
+                if not ai:
+                    await self.event("declined", id=q["id"], who=name)
+                    return True
+                d = min(max(int(minutes or q["days"]), 1), q["days"])
+                self.st["ai"]["w"] = {"by": name, "uid": uid, "until": min(time.time() + d * 86400, ai["until"]), "days": d}
+                self.past(name, self.role(uid), f"Autorizou o Claude a ler e escrever, {d} dias", f"Authorised Claude to read and write, {d} days")
+                await self.event("aiw", id=q["id"], who=name, on=True, days=d)
+                await self.people()
+            elif q["kind"] in ("inst", "del"):
+                await self.event("taken", id=q["id"], who=name, auto=False)
+                self.begin({"jid": q["id"], "k": q["kind"], "ty": q["ty"], "it": q["it"], "n": q["subject"], "who": q["who"], "role": q["role"], "by": name, "home": False})
             else:
                 await self.take(q, name, False)
         else:
@@ -947,7 +1375,7 @@ class Agent:
             if self.s:
                 return
             now = time.time()
-            self.st["ses"] = {**{k: q[k] for k in ("id", "kind", "subject", "who", "role", "ip")}, "start": now, "end": now + minutes * 60, "minutes": minutes, "by": name}
+            self.st["ses"] = {**{k: q[k] for k in ("id", "kind", "subject", "who", "role", "ip")}, "auto": auto, "start": now, "end": now + minutes * 60, "minutes": minutes, "by": name}
             self.save()
             log.info("Sessão aceite por %s, %s", name, dur(minutes))
             await self.event("active", id=q["id"], who=name, auto=auto, minutes=minutes, start=now, end=now + minutes * 60)
@@ -987,8 +1415,8 @@ class Agent:
                 await d.close()
             self.st.pop("ses")
             self.st.setdefault("clean", []).append({"id": s["id"], "tmp": s.get("tmp"), "mcp": s["kind"] == "claude", "full": s.get("mode") == "full"})
-            self.st["hist"] = ([{"who": s["who"], "role": s.get("role"), "subject": s["subject"], "kind": s["kind"], "t": s["start"], "end": time.time()}] + self.st.get("hist", []))[:10]
-            self.save()
+            m = dur(max(1, round((time.time() - s["start"]) / 60)))
+            self.past(s["who"], s.get("role"), f"{s['subject']}, {m}", f"{s['subject']}, {m}")
             log.info("Sessão terminada %s", why["pt"])
             await self.event("ended", id=s["id"], why=why)
         await self.clean()
@@ -1087,8 +1515,12 @@ class Agent:
         try:
             self.me = (await self.ha.call("auth/current_user"))["id"]
             self.ha.name = (await self.ha.call("get_config")).get("location_name") or ""
+            self.slug = self.slug or str((await self.ha.sup("GET", "/addons/self/info")).get("slug") or "")
         except Failed:
             return
+        self.lists = {}
+        if self.st.pop("rst", None):
+            self.save()
         try:
             await self.ha.subscribe(lambda e: self.load.append((e["cpu_percent"], e["memory_used_percent"])) or self.load.__delitem__(slice(0, -12)), "hardware/subscribe_system_status")
         except Failed:
@@ -1176,6 +1608,123 @@ class Agent:
     def home(self):
         return str(self.ha.name or "")
 
+    async def view(self, uid):
+        """Everything the page shows to this person."""
+        try:
+            await self.eligible()
+        except Failed:
+            pass
+        own, may = uid in self.owners(), uid in self.may()
+        q, s, v = self.pending, self.s, self.talk["view"]
+        if q and q["exp"] < time.time():
+            q = None
+        have = {m["id"] for m in (v["case"] or {"ms": []})["ms"]}
+        out = {i["id"] for i in self.st["out"] if i["ty"] == "msg"}
+        ms = (v["case"] or {"ms": []})["ms"] + [{**m, "k": "c", "rd": False, "wt": m["id"] in out} for m in self.talk["pend"] if m["id"] not in have]
+        seen = self.talk["seen"].get(uid, 0)
+        req = q and {**{k: q.get(k) for k in ("id", "kind", "subject", "reason", "who", "role", "minutes", "days", "exp", "new", "when", "say", "tell", "x", "dep", "src", "ty")}, "can": own if q["kind"] in BIG else may, "names": [self.names[i] for i in (self.owners() if q["kind"] in BIG else self.may()) if i in self.names]}
+        ses = s and {"kind": s["kind"], "who": s["who"], "role": s.get("role"), "subject": s["subject"], "end": s["end"]}
+        return {"me": {"id": uid, "n": self.names.get(uid, ""), "own": own, "may": may}, "home": self.home(), "ip": netbird_ip(), "ver": VERSION, "on": bool(self.ws), "paired": bool(self.st.get("client")), "diag": self.diag, "ready": self.ha.ready.is_set(), "req": req, "ses": ses, "pre": self.pre_now(), "ai": self.ai_now(),
+                "did": [{"x": d["x"], "t": d["t"], "un": bool(d.get("un"))} for d in self.did[:5]], "hist": self.st["hist"][:5], "clr": self.st.get("clr"), "job": self.job, "last": self.last if own and self.last and time.time() - self.last["t"] < 600 else None, "rst": self.st.get("rst") or [],
+                "chat": {"on": bool(self.st.get("srv")), "case": v["case"] and {k: v["case"][k] for k in ("n", "st", "by")}, "ms": ms, "past": v["past"], "days": v["days"], "new": sum(m["k"] == "n" and m["t"] > seen for m in ms), "seen": seen},
+                "people": [{"id": i, "n": n, "adm": i in self.adm, "own": i in self.owners(), "ok": i in self.may()} for i, n in sorted(self.names.items(), key=lambda x: x[1].lower())] if own else None, "may": [self.names[i] for i in self.may() if i in self.names]}
+
+    async def page_act(self, do, a, uid, name):
+        """What a person of the home does on the page. The name and the role never come from the page."""
+        own, role = uid in self.owners(), self.role(uid)
+        if do in ("inst", "del", "rst", "role", "clr") and not own:
+            raise Failed("Só um Dono pode fazer isto.")
+        if do in ("ok", "no"):
+            if not await self.answer(uid, do == "ok", str(a.get("id")), int(a["n"]) if a.get("n") else None):
+                raise Failed("Esta conta não pode responder.")
+            return
+        if do in ("end", "pre", "nopre", "noai", "air") and uid not in self.may():
+            raise Failed("Esta conta não pode fazer isto.")
+        if do == "end":
+            await self.finish(T(f"pelo cliente ({name})", f"by the client ({name})"))
+        elif do == "pre":
+            d, m = int(a["days"]), int(a["max"])
+            if d not in (1, 3, 7) or m not in SPENDS:
+                raise Failed("Pedido inválido")
+            self.st["pre"] = {"by": name, "uid": uid, "days": d, "until": time.time() + d * 86400, "max": m, "save": True}
+            self.save()
+            await self.event("pre", who=name, on=True, days=d)
+            await self.people()
+        elif do == "nopre":
+            self.st.pop("pre", None)
+            self.save()
+            await self.event("pre", who=name, on=False)
+            await self.people()
+        elif do == "noai":
+            if self.st.pop("ai", None):
+                self.past(name, role, "Retirou a autorização do Claude", "Withdrew Claude’s authorisation")
+                await self.event("ai", who=name, on=False)
+            await self.people()
+        elif do == "air":
+            if (self.st.get("ai") or {}).pop("w", None):
+                self.past(name, role, "O Claude voltou a só ler", "Claude is back to reading only")
+                await self.event("aiw", who=name, on=False)
+            await self.people()
+        elif do == "msg":
+            if not self.st.get("srv"):
+                raise Failed("O suporte ainda não está activo nesta casa.")
+            await self.say(uid, name, a["x"])
+        elif do == "seen":
+            t = min(float(a["t"]), time.time() + 60)
+            if t > self.talk["seen"].get(uid, 0):
+                self.talk["seen"][uid] = t
+                store("support.json", self.talk)
+                await self.push("seen", {"t": t})
+        elif do == "solved":
+            c = self.talk["view"]["case"]
+            if not c or c["n"] != int(a["n"]):
+                raise Failed("Este caso já está fechado.")
+            if not self.ws:
+                raise Failed("Sem ligação à NC Inovar. Tente daqui a pouco.")
+            await self.event("solved", n=c["n"], who=name, uid=uid)
+        elif do == "reopen":
+            x = next((x for x in self.talk["view"]["past"][:1] if x["n"] == int(a["n"]) and x["rec"]), None)
+            if not x or self.talk["view"]["case"]:
+                raise Failed("Este caso já não pode ser reaberto. Escreva uma mensagem nova.")
+            if not self.ws:
+                raise Failed("Sem ligação à NC Inovar. Tente daqui a pouco.")
+            await self.event("reopen", n=x["n"], who=name, uid=uid)
+        elif do == "clr":
+            self.st["hist"], self.st["clr"] = [], {"by": name, "t": time.time()}
+            self.save()
+            await self.event("clr", who=name)
+        elif do == "role":
+            i, el = str(a["uid"]), await self.eligible()
+            if i not in el:
+                raise Failed("Esta pessoa já não existe.")
+            o, w = [x for x in self.owners() if x != i], [x for x in self.may() if x != i]
+            if a.get("own"):
+                if i not in self.adm:
+                    raise Failed("Um Dono precisa de uma conta de administrador no Home Assistant.")
+                o.append(i)
+            elif not o:
+                raise Failed("Tem de ficar pelo menos um Dono.")
+            if a.get("ok") or a.get("own"):
+                w.append(i)
+            was = (i in self.owners(), i in self.may())
+            await self.roles(o, w)
+            if was != (i in self.owners(), i in self.may()):
+                await self.event("role", who=name, n=el[i], own=i in self.owners(), ok=i in self.may())
+            await self.people()
+        elif do in ("inst", "del"):
+            ty = str(a["ty"])
+            x = await self.one(ty, str(a["it"]))
+            self.fits(do, x)
+            if ty == "int" and do == "inst":
+                raise Failed("As integrações juntam-se na página do Home Assistant.")
+            if x.get("dep") and do == "del" and not a.get("sure"):
+                raise Failed("Confirme que percebe o que deixa de funcionar.")
+            self.begin({"jid": secrets.token_hex(8), "k": do, "ty": ty, "it": x["id"], "n": x["n"], "who": name, "role": role, "by": name, "home": True})
+        elif do == "rst":
+            await self.restart(name, role)
+        else:
+            raise Failed("Pedido inválido")
+
     async def web(self):
         @web.middleware
         async def ingress_only(req, handler):
@@ -1183,65 +1732,50 @@ class Agent:
                 raise web.HTTPForbidden()
             return await handler(req)
 
+        def person(req):
+            """Home Assistant says who this is. The page cannot."""
+            return req.headers.get("X-Remote-User-Id", "")
+
         async def show(req):
-            uid = req.headers.get("X-Remote-User-Id", "")
-            names = {}
-            try:
-                names = await self.eligible()
-            except Failed:
-                pass
-            devs = None
-            if self.st.get("client") and self.ha.ready.is_set():
-                try:
-                    devs = await asyncio.wait_for(self.devs(4 if self.chk["run"] else 20), 8)
-                except (Failed, TimeoutError):
-                    pass
-            body = page(req.headers.get("Accept-Language", "pt"), self.csrf, uid in self.st["who"], [names[i] for i in self.st["who"] if i in names], self.pending, self.s, self.pre_now(), self.ai_now(), bool(self.ws), bool(self.st.get("client")), self.diag,
-                        self.home(), netbird_ip(), devs, self.chk, self.st.get("hist", []), "todos" in req.query, VERSION, self.z.view())
-            return web.Response(text=body, content_type="text/html", headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"})
+            nonce = secrets.token_urlsafe(16)
+            return web.Response(text=page(req.headers.get("Accept-Language", "pt"), self.csrf, nonce), content_type="text/html", headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; connect-src 'self'; img-src data:; form-action 'none'; base-uri 'none'"})
 
-        async def reply(req):
-            f = await req.post()
-            uid = req.headers.get("X-Remote-User-Id", "")
-            act = f.get("do")
-            if not secrets.compare_digest(str(f.get("csrf", "")), self.csrf) or not uid or uid not in self.st["who"] and act != "chk":
-                raise web.HTTPForbidden(text="Esta conta não pode responder.")
-            if act == "chk":  # only asks the devices how they are: anyone who uses this Home Assistant may do it
-                try:
-                    if time.time() - self.chk["t"] > 5:
-                        await self.op_check({"ids": [str(f["dev"])] if f.get("dev") else None})
-                except Failed:
-                    pass
-                raise web.HTTPSeeOther("./?todos=1" if f.get("todos") else "./")
-            name = (await self.eligible()).get(uid)
-            if not name:
+        async def state(req):
+            uid = person(req)
+            self.here[uid] = time.time()
+            v = await self.view(uid)
+            h = hashlib.sha1(json.dumps(v, sort_keys=True, default=str).encode()).hexdigest()[:16]
+            if req.query.get("h") == h:
+                return web.Response(status=204, headers={"Cache-Control": "no-store"})
+            return web.json_response({**v, "h": h, "now": time.time()}, dumps=lambda x: json.dumps(x, ensure_ascii=False, default=str), headers={"Cache-Control": "no-store"})
+
+        async def cat(req):
+            await self.eligible()
+            if person(req) not in self.owners():
                 raise web.HTTPForbidden()
-            if act in ("ok", "no"):
-                await self.answer(uid, act == "ok", str(f.get("id")), str(f.get("min") or "").isdigit() and int(f["min"]) or None)
-            elif act == "end":
-                await self.finish(T(f"pelo cliente ({name})", f"by the client ({name})"))
-            elif act == "pre":
-                d, m = int(f.get("days", 1)), int(f.get("max", 60))
-                if d not in (1, 3, 7) or m not in (15, 30, 60, 120, 240, 480, 720, 1440):
-                    raise web.HTTPBadRequest()
-                self.st["pre"] = {"by": name, "uid": uid, "days": d, "until": time.time() + d * 86400, "max": m, "save": True}
-                self.save()
-                await self.event("pre", who=name, on=True, days=d)
-                await self.people()
-            elif act == "nopre":
-                self.st.pop("pre", None)
-                self.save()
-                await self.event("pre", who=name, on=False)
-                await self.people()
-            elif act == "noai":
-                if self.st.pop("ai", None):
-                    self.save()
-                    await self.event("ai", who=name, on=False)
-                await self.people()
-            raise web.HTTPSeeOther("./")
+            try:
+                return web.json_response(await self.op_cat({k: req.query.get(k) for k in ("ty", "find", "cat", "st", "off", "lim", "reload")}), headers={"Cache-Control": "no-store"})
+            except (Failed, ValueError, KeyError) as e:
+                return web.json_response({"e": str(e)}, status=409)
 
-        app = web.Application(middlewares=[ingress_only])
-        app.add_routes([web.get("/", show), web.post("/reply", reply)])
+        async def act(req):
+            uid = person(req)
+            if not uid or not secrets.compare_digest(req.headers.get("X-NC", ""), self.csrf):
+                raise web.HTTPForbidden()
+            try:
+                a = await req.json()
+                name = (await self.eligible()).get(uid)
+                if not name:
+                    raise Failed("Esta conta só pode ver.")
+                r = await self.page_act(str(a.get("do")), a, uid, name)
+                return web.json_response({"ok": True, **(r or {})})
+            except Failed as e:
+                return web.json_response({"e": str(e)}, status=409)
+            except (KeyError, TypeError, ValueError):
+                return web.json_response({"e": "Pedido inválido"}, status=400)
+
+        app = web.Application(middlewares=[ingress_only], client_max_size=20000)
+        app.add_routes([web.get("/", show), web.get("/api/state", state), web.get("/api/cat", cat), web.post("/api/do", act)])
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         port = int(E("AGENT_WEB_PORT") or 0)

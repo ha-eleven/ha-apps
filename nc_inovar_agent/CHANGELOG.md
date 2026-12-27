@@ -1,3 +1,16 @@
+# 1.4.0
+
+- Página nova, que se actualiza sozinha: Início, Apps e integrações, Pessoas. Tem um botão “Actualizar” e diz quando foi lida.
+- Chat com a NC Inovar. Cada problema é um caso, com quem está a ajudar, como ficou e os casos anteriores.
+- Papéis: o Dono instala, apaga e deixa o Claude escrever. O Morador fala no chat e, se o Dono deixar, aceita acessos e automações.
+- O Dono instala e apaga apps, extensões do Marketplace e integrações. É feita uma cópia de segurança antes de apagar.
+- Pedidos novos: instalar, apagar, e deixar o assistente de IA (Claude) ligar equipamentos e guardar automações durante 1, 7 ou 30 dias. Só um Dono pode aceitar.
+- “O que o Claude fez”, com botão para desfazer.
+- “Últimas visitas e alterações” pode ser limpa. A lista de equipamentos saiu desta página.
+- O Home Assistant abre dentro do HA Manager. A porta 18123 só aceita ligações do HA Manager.
+
+Precisa do HA Manager 1.5.0. Actualize primeiro o HA Manager e a regra de rede do NetBird (nc-painel para nc-clientes, TCP 18123). Não é preciso um código de ligação novo.
+
 # 1.3.0
 
 - Pedido novo: autorizar um assistente de IA (Claude) a ver esta casa, por 1 a 90 dias. Pode ser retirado nesta página a qualquer momento.
