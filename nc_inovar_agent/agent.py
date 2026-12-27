@@ -25,11 +25,12 @@ from aiohttp import web
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+import rules
 from devices import devices, ts
 from panel import dur, page
 from zigbee import Zigbee
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 E = os.environ.get
 DATA = Path(E("AGENT_DATA", "/data"))
 SUP = E("AGENT_SUPERVISOR", "http://supervisor")
@@ -37,7 +38,7 @@ TOKEN = E("SUPERVISOR_TOKEN", "")
 HA_HOST = E("AGENT_HA_HOST", "127.0.0.1")
 INGRESS = E("AGENT_INGRESS_PEER", "172.30.32.2")
 NET = [ipaddress.ip_network(n) for n in E("AGENT_NETBIRD_NET", "100.64.0.0/10").split(",")]
-PORT_HA, PORT_MCP = 18123, 18583
+PORT_HA = 18123
 TICK = float(E("AGENT_TICK", "15"))
 PAIR = re.compile(r"^NCHA1-(?P<host>(?P<ip>\d{1,3}(?:\.\d{1,3}){3}):(?P<port>\d{2,5}))-(?P<fp>[0-9a-f]{64})-(?P<code>[A-Z0-9]{16})$")
 TMP = "NC Inovar (temporário)"
@@ -258,7 +259,7 @@ AUTO_PATH = re.compile(r"^/api/config/automation/config/([\w-]{1,120})$")
 
 class Agent:
     def __init__(self):
-        self.opt = {"codigo": "", "manter_ha_mcp_desligado": True, **load("options.json", {})}
+        self.opt = {"codigo": "", **load("options.json", {})}
         self.st = load("agent.json", {})
         self.st.setdefault("who", [])
         self.st.setdefault("out", [])
@@ -270,12 +271,12 @@ class Agent:
         self.load: list = []
         self.pending: dict | None = None
         self.diag = {"i": -1, "bad": None}
-        self.doors = {"remote": Door("Home Assistant", PORT_HA), "claude": Door("HA-MCP", PORT_MCP)}
+        self.doors = {"remote": Door("Home Assistant", PORT_HA)}
         self.lock = asyncio.Lock()
         self.kick = asyncio.Event()
         self.csrf = secrets.token_urlsafe(24)
         self.me = None  # our own user in Home Assistant
-        self.mcp_at = 0.0
+        self.saving = asyncio.Lock()
         self.z = Zigbee(self.ha, self.z_changed, load, store)
         self.zsent: dict = {}
         self.ztell: asyncio.TimerHandle | None = None
@@ -705,7 +706,7 @@ class Agent:
         if gone:
             self.st["who"] = [i for i in self.st["who"] if i in el]
             self.save()
-        await self.push("people", {"people": [{"id": i, "name": n, "phone": bool(ph.get(i))} for i, n in el.items()], "who": self.st["who"], "pre": self.pre_now()})
+        await self.push("people", {"people": [{"id": i, "name": n, "phone": bool(ph.get(i))} for i, n in el.items()], "who": self.st["who"], "pre": self.pre_now(), "ai": self.ai_now()})
 
     async def op_who(self, a):
         el, new = await self.eligible(), list(dict.fromkeys(str(i) for i in a["ids"]))
@@ -715,6 +716,8 @@ class Agent:
         self.st["who"] = new
         if self.st.get("pre") and self.st["pre"]["uid"] not in new:
             self.st.pop("pre")
+        if self.st.get("ai") and self.st["ai"]["uid"] not in new:
+            self.st.pop("ai")
         self.save()
         if old and set(old) != set(new):  # the home is told when this changes
             await self.tell("Quem pode aceitar pedidos mudou", "A NC Inovar alterou as pessoas que podem aceitar pedidos: " + ", ".join(el[i] for i in new) + ".", sorted(set(old) | set(new)))
@@ -727,7 +730,16 @@ class Agent:
             self.st.pop("pre")
             self.save()
             p = None
-        return p and {k: p[k] for k in ("by", "until", "max", "ai", "days")}
+        return p and {**{k: p[k] for k in ("by", "until", "max", "days")}, "save": bool(p.get("save"))}
+
+    def ai_now(self):
+        """Did somebody of the home agree that an AI assistant may read it? HA Manager follows what is written here."""
+        a = self.st.get("ai")
+        if a and a["until"] <= time.time():
+            self.st.pop("ai")
+            self.save()
+            a = None
+        return a and {k: a[k] for k in ("by", "until", "days")}
 
     async def tell(self, title, body, who=None, actions=None, nid="nc_inovar"):
         try:
@@ -764,31 +776,132 @@ class Agent:
 
     # ---------- requests and sessions
     async def op_ask(self, a):
-        q = {"id": str(a["id"])[:60], "kind": a["kind"], "mode": a.get("mode"), "subject": str(a["subject"])[:120], "reason": str(a.get("reason") or "")[:200], "who": str(a["who"])[:100], "role": {k: str((a.get("role") or {}).get(k) or "")[:60] for k in ("pt", "en")}, "minutes": int(a["minutes"]), "ip": str(a.get("ip") or ""), "exp": time.time() + min(max(int(a["ttl"]), 60), 7200)}
-        if q["kind"] not in ("remote", "claude", "test") or not 1 <= q["minutes"] <= (240 if q["kind"] == "claude" else 1440) or q["kind"] == "claude" and q["mode"] not in ("readonly", "full"):
+        q = {"id": str(a["id"])[:60], "kind": a["kind"], "subject": str(a["subject"])[:160], "reason": str(a.get("reason") or "")[:200], "who": str(a["who"])[:100], "role": {k: str((a.get("role") or {}).get(k) or "")[:60] for k in ("pt", "en")}, "minutes": int(a["minutes"]), "ip": str(a.get("ip") or ""), "exp": time.time() + min(max(int(a["ttl"]), 60), 7200)}
+        k = q["kind"]
+        if k not in ("remote", "test", "ai", "save") or k == "remote" and not 1 <= q["minutes"] <= 1440:
             raise Failed("Pedido inválido")
-        if q["kind"] != "test" and (not in_net(q["ip"]) or not netbird_ip()):
+        if k == "remote" and (not in_net(q["ip"]) or not netbird_ip()):
             raise Failed("O pedido tem de vir de um computador ligado ao NetBird")
-        if self.s:
+        if k == "save":
+            await self.want(q, a)
+        if self.s and not (k == "save" and self.s["kind"] == "remote"):
             if self.s["id"] == q["id"]:
                 return {}
             raise Failed("Já há uma sessão aberta nesta casa")
         if not self.st["who"]:
             raise Failed("Ainda não foi escolhido quem pode aceitar pedidos nesta casa")
+        w = self.pending
+        if w and w["exp"] > time.time() and w["id"] != q["id"] and not (k == w["kind"] == "save" and w["aid"] == q["aid"]):
+            raise Failed("Já há um pedido à espera da resposta do cliente", "busy")
         p = self.pre_now()
-        if p and q["kind"] != "test" and (q["kind"] == "remote" or p["ai"]):
+        if k == "save" and self.s:
+            await self.take(q, self.s["by"], True)
+            return {}
+        if k == "save" and p and p["save"] and self.ai_now() and not any(f["hard"] for f in q["facts"]):
+            await self.take(q, p["by"], True)
+            return {}
+        if k == "remote" and p:
             await self.start(q, min(q["minutes"], p["max"]), p["by"], True)
             return {}
-        self.pending = q
-        if q["kind"] == "test":
+        by = f"Pedido por {q['who']}{', ' + q['role']['pt'] if q['role']['pt'] else ''}"
+        if k == "ai":
+            q["days"] = min(max(int(a["days"]), 1), 90)
+            t, b = "Autorizar o assistente de IA (Claude)?", f"A NC Inovar quer usar um assistente de IA para criar automações na sua casa. Ele vê equipamentos, automações e registos. Não vê contactos nem altera nada sozinho. {by}, {q['days']} dias."
+        elif k == "save":
+            t, b = ("Nova automação" if q["new"] else "Alterar uma automação"), f"“{q['subject']}”: {'; '.join(q['tell']['pt'])}. {by}."[:600]
+        elif k == "test":
             t, b = "Pedido de teste da NC Inovar", "Toque em Aceitar para confirmar que recebe os nossos pedidos. Nada é aberto."
         else:
-            t = "A NC Inovar pede acesso"
-            b = f"{q['subject']}. {q['reason']}".strip(" .") + f". Pedido por {q['who']}{', ' + q['role']['pt'] if q['role']['pt'] else ''}, {dur(q['minutes'])}."
-            if q["kind"] == "claude":
-                b += " Vai ser usado um assistente de IA (Claude)" + (", que pode alterar o sistema." if q["mode"] == "full" else ", só para ver.") + " Dados da sua casa são enviados para esse serviço."
+            t, b = "A NC Inovar pede acesso", f"{q['subject']}. {q['reason']}".strip(" .") + f". {by}, {dur(q['minutes'])}."
+        self.pending = q
         await self.tell(t, b, actions=[{"action": f"NCI_OK_{q['id']}", "title": "Aceitar", "authenticationRequired": True}, {"action": f"NCI_NO_{q['id']}", "title": "Recusar", "destructive": True}])
         return {}
+
+    async def want(self, q, a):
+        """An automation that somebody at NC Inovar already confirmed. What is shown to the client is worked out here, from the automation itself."""
+        q |= {"aid": str(a["aid"]), "new": bool(a["new"]), "cfg": a["cfg"], "before": a.get("before"), "area": a.get("area") and str(a["area"])[:80], "when": {k: str((a.get("when") or {}).get(k) or "")[:300] for k in ("pt", "en")}, "say": str(a.get("say") or "")[:600]}
+        if not re.fullmatch(r"[\w-]{1,120}", q["aid"]):
+            raise Failed("Pedido inválido")
+        try:
+            facts = rules.check(q["cfg"])
+        except rules.Refused as e:
+            raise Failed(str(e)) from e
+        q["subject"] = q["cfg"]["alias"].strip()
+        st = {s["entity_id"]: s["attributes"] for s in await self.ha.call("get_states", 60)}
+        if miss := [e for f in facts for e in f["e"] if e not in st]:
+            raise Failed(f"Este equipamento não existe nesta casa: {miss[0]}", "gone")
+        q["facts"] = rules.soft_cover(facts, {e: x.get("device_class") for e, x in st.items() if e.startswith("cover.")})
+        nm = lambda e: str(st[e].get("friendly_name") or e)  # noqa: E731
+        q["tell"] = {"pt": rules.tell(facts, nm), "en": rules.tell(facts, nm, True)}
+
+    async def op_ai_off(self, a):
+        """NC Inovar gives the permission back. Only the home can grant it."""
+        if self.st.pop("ai", None):
+            self.save()
+            await self.people()
+        return {}
+
+    async def take(self, q, name, auto):
+        """Accepted: written down first, so that a restart in the middle does not lose it."""
+        self.st.setdefault("todo", []).append({**{k: q[k] for k in ("id", "aid", "new", "cfg", "before", "area", "subject", "who", "role")}, "by": name, "auto": auto, "t": time.time()})
+        self.save()
+        await self.event("taken", id=q["id"], who=name, auto=auto)
+        self.task(self.save_all())
+
+    async def save_all(self):
+        async with self.saving:
+            for x in list(self.st.get("todo", [])):
+                try:
+                    ent = await self.save_one(x)
+                    ok = {"ok": True, "ent": ent}
+                except Failed as e:
+                    if e.code in ("disconnected", "timeout") and time.time() - x["t"] < 1200:
+                        return  # Home Assistant is restarting: tried again on the next turn
+                    log.warning("A automação não foi guardada: %s", e)
+                    ok = {"ok": False, "err": str(e)[:300], "code": e.code}
+                self.st["todo"].remove(x)
+                if ok["ok"]:
+                    self.st["hist"] = ([{"who": x["who"], "role": x["role"], "subject": x["subject"], "kind": "save", "new": x["new"], "t": time.time(), "end": time.time()}] + self.st.get("hist", []))[:10]
+                self.save()
+                await self.event("saved", id=x["id"], who=x["by"], auto=x["auto"], **ok)
+                if ok["ok"]:
+                    log.info("Automação guardada: %s", x["subject"])
+                    await self.tell("Automação guardada" if x["new"] else "Automação alterada", f"“{x['subject']}” já está activa. Pedida por {x['who']}, {'pré-autorizada' if x['auto'] else 'aceite'} por {x['by']}.")
+
+    async def save_one(self, x):
+        path = f"/api/config/automation/config/{x['aid']}"
+        try:
+            cur = await self.ha.core("GET", path)
+        except Failed as e:
+            if e.code != "404":
+                raise
+            cur = None
+        same = lambda c, d: c is not None and d is not None and {k: v for k, v in c.items() if k != "id"} == {k: v for k, v in d.items() if k != "id"}  # noqa: E731
+        if not same(cur, x["cfg"]):
+            if x["new"] and cur is not None or not x["new"] and not same(cur, x["before"]):
+                raise Failed("Esta automação foi alterada na casa depois da proposta. Peça uma versão nova ao Claude." if cur else "Esta automação já não existe na casa.", "changed")
+            r = await self.ha.call("validate_config", triggers=x["cfg"]["triggers"], conditions=x["cfg"].get("conditions", []), actions=x["cfg"]["actions"])
+            if bad := [v["error"] for v in r.values() if not v["valid"]]:
+                raise Failed("O Home Assistant não aceitou a automação: " + str(bad[0])[:240], "invalid")
+            await self.ha.core("POST", path, {k: v for k, v in x["cfg"].items() if k != "id"})
+        ent = None
+        for _ in range(30):
+            ent = next((s for s in await self.ha.call("get_states", 60) if s["entity_id"].startswith("automation.") and str(s["attributes"].get("id")) == x["aid"]), None)
+            if ent and ent["state"] != "unavailable":
+                break
+            await asyncio.sleep(0.4)
+        if not ent or ent["state"] == "unavailable":
+            if x["before"]:
+                await self.ha.core("POST", path, {k: v for k, v in x["before"].items() if k != "id"})
+            else:
+                await self.ha.core("DELETE", path)
+            raise Failed("A automação não arrancou. Ficou tudo como estava.", "invalid")
+        if x["new"] and x.get("area"):
+            try:
+                await self.ha.call("config/entity_registry/update", entity_id=ent["entity_id"], area_id=x["area"])
+            except Failed:
+                pass
+        return ent["entity_id"]
 
     async def op_cancel(self, a):
         if self.pending and self.pending["id"] == a["id"]:
@@ -812,8 +925,18 @@ class Agent:
             await self.hush()
             await self.event("tested" if ok else "declined", id=q["id"], who=name)
         elif ok:
-            top = 240 if q["kind"] == "claude" else 1440
-            await self.start(q, min(max(int(minutes or q["minutes"]), 1), top), name, False)
+            if q["kind"] == "remote":
+                await self.start(q, min(max(int(minutes or q["minutes"]), 1), 1440), name, False)
+                return True
+            await self.hush()
+            if q["kind"] == "ai":
+                d = min(max(int(minutes or q["days"]), 1), q["days"])
+                self.st["ai"] = {"by": name, "uid": uid, "until": time.time() + d * 86400, "days": d}
+                self.save()
+                await self.event("ai", id=q["id"], who=name, on=True, days=d)
+                await self.people()
+            else:
+                await self.take(q, name, False)
         else:
             await self.hush()
             await self.event("declined", id=q["id"], who=name)
@@ -824,14 +947,12 @@ class Agent:
             if self.s:
                 return
             now = time.time()
-            self.st["ses"] = {**{k: q[k] for k in ("id", "kind", "mode", "subject", "who", "role", "ip")}, "start": now, "end": now + minutes * 60, "minutes": minutes, "by": name}
+            self.st["ses"] = {**{k: q[k] for k in ("id", "kind", "subject", "who", "role", "ip")}, "start": now, "end": now + minutes * 60, "minutes": minutes, "by": name}
             self.save()
             log.info("Sessão aceite por %s, %s", name, dur(minutes))
             await self.event("active", id=q["id"], who=name, auto=auto, minutes=minutes, start=now, end=now + minutes * 60)
         self.kick.set()
-        t = asyncio.create_task(self.open_remote() if q["kind"] == "remote" else self.tell_open())
-        self.busy.add(t)
-        t.add_done_callback(self.busy.discard)
+        self.task(self.open_remote())
 
     async def tell_open(self):
         s = self.s
@@ -865,7 +986,7 @@ class Agent:
             for d in self.doors.values():
                 await d.close()
             self.st.pop("ses")
-            self.st.setdefault("clean", []).append({"id": s["id"], "tmp": s.get("tmp"), "mcp": s["kind"] == "claude", "full": s["mode"] == "full"})
+            self.st.setdefault("clean", []).append({"id": s["id"], "tmp": s.get("tmp"), "mcp": s["kind"] == "claude", "full": s.get("mode") == "full"})
             self.st["hist"] = ([{"who": s["who"], "role": s.get("role"), "subject": s["subject"], "kind": s["kind"], "t": s["start"], "end": time.time()}] + self.st.get("hist", []))[:10]
             self.save()
             log.info("Sessão terminada %s", why["pt"])
@@ -887,7 +1008,7 @@ class Agent:
                     except Failed as e:
                         if e.code != "not_found":
                             raise
-                if c["mcp"]:
+                if c["mcp"]:  # left by version 1.2.0
                     await self.mcp_stop()
                     if c["full"]:
                         await self.review(c["id"])
@@ -898,7 +1019,7 @@ class Agent:
             self.save()
             await self.event("clean", id=c["id"])
 
-    # ---------- HA-MCP
+    # ---------- left by version 1.2.0, which could start HA-MCP for a session
     async def mcp_app(self):
         for x in (await self.ha.sup("GET", "/addons"))["addons"]:
             if x["slug"].endswith("ha_mcp") or x.get("name") == "Home Assistant MCP Server":
@@ -910,57 +1031,7 @@ class Agent:
         if x and x.get("state") == "started":
             await self.ha.sup("POST", f"/addons/{x['slug']}/stop", {}, 120)
 
-    async def op_mcp_on(self, a):
-        """After the client accepted (and after the backup, for full control)."""
-        self.need("claude")
-        s = self.s
-        if s["id"] != a["id"]:
-            raise Failed("A sessão já não é a mesma")
-        x = await self.mcp_app()
-        if not x:
-            raise Failed("O HA-MCP não está instalado")
-        if s["mode"] == "full" and not s.get("base"):
-            store("base.json", await self.all_autos())
-            s["base"] = True
-            self.save()
-        slug = x["slug"]
-        await self.ha.sup("POST", f"/addons/{slug}/options", {"boot": "manual", "watchdog": False})
-        s["on"] = True
-        self.save()
-        if x.get("state") != "started":
-            await self.ha.sup("POST", f"/addons/{slug}/start", {}, 300)
-        for _ in range(40):
-            i = await self.ha.sup("GET", f"/addons/{slug}/info")
-            if i.get("state") == "started":
-                break
-            await asyncio.sleep(1.5)
-        else:
-            raise Failed("O HA-MCP não arrancou a tempo")
-        path = str((i.get("options") or {}).get("secret_path") or "")
-        for _ in range(12):
-            if path:
-                break
-            found = re.findall(r":\d+(/private_[A-Za-z0-9_\-]{8,})", await self.logs(slug))
-            path = found[-1] if found else ""
-            if not path:
-                await asyncio.sleep(2.5)
-        if not path:
-            raise Failed("O agente não encontrou o endereço secreto do HA-MCP nos registos da app")
-        port = next((v for v in (i.get("network") or {}).values() if v), 9583)
-        self.need("claude")
-        await self.doors["claude"].open(s["end"], s["ip"], int(port))
-        s["mport"] = int(port)
-        self.save()
-        return {"url": f"http://{netbird_ip()}:{PORT_MCP}/{path.strip('/')}", "ver": x.get("version")}
-
-    async def logs(self, slug):
-        try:
-            async with self.ha.http.get(f"{SUP}/addons/{slug}/logs", headers={"Accept": "text/plain"}, timeout=aiohttp.ClientTimeout(total=30)) as r:
-                return await r.text(errors="replace")
-        except (aiohttp.ClientError, OSError, TimeoutError):
-            return ""
-
-    # ---------- what Claude changed
+    # ---------- what Claude changed in a session of version 1.2.0
     async def all_autos(self):
         out = {}
         for x in await self.ha.call("get_states", 60):
@@ -1049,10 +1120,8 @@ class Agent:
             try:
                 if s["kind"] == "remote" and s.get("port") and time.time() < s["end"]:
                     await self.doors["remote"].open(s["end"], s["ip"], s["port"])
-                elif s["kind"] == "remote":
+                else:
                     await self.finish(T("porque o agente reiniciou", "because the agent restarted"))
-                elif s["kind"] == "claude" and s.get("mport") and time.time() < s["end"]:
-                    await self.doors["claude"].open(s["end"], s["ip"], s["mport"])
             except (Failed, OSError) as e:
                 log.warning("A porta não voltou a abrir: %s", e)
         n = 0
@@ -1085,12 +1154,14 @@ class Agent:
             q, self.pending = self.pending, None
             await self.hush()
             await self.event("expired", id=q["id"])
-        if self.st.get("pre") and not self.pre_now():
+        if self.st.get("pre") and not self.pre_now() or self.st.get("ai") and not self.ai_now():
             await self.people()
         if not self.ha.ready.is_set():
             return
         if self.st.get("clean"):
             await self.clean()
+        if self.st.get("todo") and not self.saving.locked():
+            self.task(self.save_all())
         if n % 8 == 7 and not self.z.on:
             await self.mqtt()
         if n % 4 == 0:
@@ -1100,13 +1171,6 @@ class Agent:
                 if u["name"] == TMP and u["id"] != keep and not self.lock.locked() and not (self.s and self.s["kind"] == "remote" and not keep):
                     await self.ha.call("config/auth/delete", user_id=u["id"])
                     log.warning("Conta temporária esquecida apagada")
-            if self.opt["manter_ha_mcp_desligado"] and not (self.s or {}).get("on") and not self.st.get("clean"):
-                x = await self.mcp_app()
-                if x and x.get("state") == "started" and not (self.s and self.s["kind"] == "claude"):
-                    log.warning("O HA-MCP estava ligado sem sessão: a desligar")
-                    await self.ha.sup("POST", f"/addons/{x['slug']}/options", {"boot": "manual", "watchdog": False})
-                    await self.mcp_stop()
-                    await self.event("mcp_off")
 
     # ---------- the page of the home
     def home(self):
@@ -1132,7 +1196,7 @@ class Agent:
                     devs = await asyncio.wait_for(self.devs(4 if self.chk["run"] else 20), 8)
                 except (Failed, TimeoutError):
                     pass
-            body = page(req.headers.get("Accept-Language", "pt"), self.csrf, uid in self.st["who"], [names[i] for i in self.st["who"] if i in names], self.pending, self.s, self.pre_now(), bool(self.ws), bool(self.st.get("client")), self.diag,
+            body = page(req.headers.get("Accept-Language", "pt"), self.csrf, uid in self.st["who"], [names[i] for i in self.st["who"] if i in names], self.pending, self.s, self.pre_now(), self.ai_now(), bool(self.ws), bool(self.st.get("client")), self.diag,
                         self.home(), netbird_ip(), devs, self.chk, self.st.get("hist", []), "todos" in req.query, VERSION, self.z.view())
             return web.Response(text=body, content_type="text/html", headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"})
 
@@ -1160,7 +1224,7 @@ class Agent:
                 d, m = int(f.get("days", 1)), int(f.get("max", 60))
                 if d not in (1, 3, 7) or m not in (15, 30, 60, 120, 240, 480, 720, 1440):
                     raise web.HTTPBadRequest()
-                self.st["pre"] = {"by": name, "uid": uid, "days": d, "until": time.time() + d * 86400, "max": m, "ai": f.get("ai") == "1"}
+                self.st["pre"] = {"by": name, "uid": uid, "days": d, "until": time.time() + d * 86400, "max": m, "save": True}
                 self.save()
                 await self.event("pre", who=name, on=True, days=d)
                 await self.people()
@@ -1168,6 +1232,11 @@ class Agent:
                 self.st.pop("pre", None)
                 self.save()
                 await self.event("pre", who=name, on=False)
+                await self.people()
+            elif act == "noai":
+                if self.st.pop("ai", None):
+                    self.save()
+                    await self.event("ai", who=name, on=False)
                 await self.people()
             raise web.HTTPSeeOther("./")
 

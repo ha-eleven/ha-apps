@@ -1,3 +1,12 @@
+# 1.3.0
+
+- Pedido novo: autorizar um assistente de IA (Claude) a ver esta casa, por 1 a 90 dias. Pode ser retirado nesta página a qualquer momento.
+- Pedido novo: guardar uma automação que a NC Inovar já confirmou. A página mostra o que ela faz antes de aceitar.
+- O agente lê cada automação e recusa tudo o que não seja uma acção normal da casa. As que destrancam, desarmam ou abrem portas perguntam sempre, mesmo com pré-autorização.
+- Deixa de usar o HA-MCP. A porta 18583 já não existe e a opção “Manter o HA-MCP desligado” desaparece.
+
+Precisa do HA Manager 1.4.0. Não é preciso um código de ligação novo.
+
 # 1.2.0
 
 - Lê o estado dos equipamentos directamente no Zigbee2MQTT: online, sem resposta e último contacto verdadeiro.

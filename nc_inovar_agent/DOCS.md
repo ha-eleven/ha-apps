@@ -18,9 +18,19 @@ Quando a NC Inovar precisa de entrar na casa, aparece um pedido. Abra **NC Inova
 
 **Sempre:** ler o estado do sistema, dos equipamentos e das automações; perguntar aos equipamentos se respondem; criar e enviar cópias de segurança encriptadas; instalar actualizações; reiniciar.
 
-**Só depois de o cliente aceitar, e até à hora combinada:** abrir o Home Assistant num único computador da NC Inovar, com uma conta temporária; alterar automações; ligar o HA-MCP para um assistente de IA.
+**Só depois de o cliente aceitar, e até à hora combinada:** abrir o Home Assistant num único computador da NC Inovar, com uma conta temporária; alterar automações.
+
+**Só depois de o cliente aceitar cada uma, ou com pré-autorização:** guardar uma automação escrita com um assistente de IA e confirmada pela NC Inovar. As que destrancam, desarmam ou abrem portas perguntam sempre.
 
 Qualquer outro comando é recusado aqui, mesmo que venha do HA Manager.
+
+## Assistente de IA (Claude)
+
+A NC Inovar pode pedir autorização para um assistente de IA ver esta casa: equipamentos, estados, automações e registos. O pedido diz por quantos dias e o cliente pode escolher menos. Sem autorização, o assistente só conhece o nome da casa.
+
+O assistente não fala com esta app nem com este Home Assistant. Só escreve propostas no HA Manager. Nada é guardado sem duas confirmações: a da NC Inovar e a do cliente.
+
+O agente lê cada automação antes de a mostrar. Só aceita acções normais da casa, com os equipamentos escolhidos um a um. Recusa comandos do sistema, pedidos à internet, webhooks e tudo o que não conhece.
 
 ## Zigbee2MQTT
 
@@ -40,4 +50,3 @@ Só abrem no endereço NetBird, só durante uma sessão aprovada e só para o co
 | Porta | Uso |
 |---|---|
 | 18123 | Home Assistant |
-| 18583 | HA-MCP |

@@ -5,8 +5,9 @@ from datetime import datetime
 
 T = {
     "pt": {"none": "Ninguém está ligado à sua casa", "none2": "A NC Inovar vigia o estado do sistema. Para entrar, tem de lhe pedir primeiro.", "ask": "{} pede acesso", "ask2": "Ninguém entra sem a sua resposta.", "by": "Pedido por {}.", "test": "Pedido de teste", "test2": "Toque em Aceitar para confirmar que recebe os nossos pedidos. Nada é aberto.",
-           "ai": "Vai ser usado um assistente de IA (Claude).", "ai_full": "Pode alterar o sistema. É feita uma cópia de segurança antes.", "ai_read": "Só pode ver, não altera nada.", "ai_data": "Dados da sua casa são enviados para esse serviço.", "ai_now": "Está a ser usado um assistente de IA (Claude).", "for": "Durante", "yes": "Aceitar", "no": "Recusar", "exp": "O pedido expira às {}.",
-           "open": "{} está na sua casa", "until": "Termina às {}.", "stop": "Terminar agora", "pre": "Pré-autorização", "pre2": "Aceita pedidos sem perguntar, dentro destes limites. Pode desligar a qualquer momento.", "pre_on": "Activa até {}, sessões até {}.", "pre_ai": "Inclui assistente de IA.", "days": "Válida por", "max": "Sessão até", "day": "dia", "dayz": "dias", "inc": "Incluir assistente de IA", "on": "Activar", "off": "Desligar",
+           "ai1": "Autorizar o assistente de IA (Claude)?", "ai2": "A NC Inovar quer usar um assistente de IA para criar automações na sua casa.", "ai3": ["Ele vê os equipamentos, as automações e os registos desta casa. Esses dados são enviados para o Claude, da Anthropic.", "Não vê contactos nem moradas.", "Não liga, desliga nem altera nada. As automações só são guardadas depois de a NC Inovar as confirmar e de serem aceites aqui."], "aih": "Assistente de IA (Claude)", "aion": "Autorizado por {} até {}. Pode ver os equipamentos, as automações e os registos.", "aioff": "Retirar autorização",
+           "sv_new": "Guardar uma automação nova?", "sv_ch": "Alterar uma automação?", "sv2": "A NC Inovar já a confirmou. Foi escrita com um assistente de IA (Claude).", "sv_when": "Quando", "sv_does": "O que faz", "sv_say": "Explicação do Claude", "h_new": "automação nova", "h_ch": "automação alterada", "for": "Durante", "yes": "Aceitar", "no": "Recusar", "exp": "O pedido expira às {}.",
+           "open": "{} está na sua casa", "until": "Termina às {}.", "stop": "Terminar agora", "pre": "Pré-autorização", "pre2": "Aceita pedidos sem perguntar, dentro destes limites. Pode desligar a qualquer momento.", "pre_on": "Activa até {}, sessões até {}.", "pre_ai": "Inclui guardar automações que a NC Inovar já confirmou. As que destrancam, desarmam ou abrem portas perguntam sempre.", "days": "Válida por", "max": "Sessão até", "day": "dia", "dayz": "dias", "on": "Activar", "off": "Desligar",
            "only": "Só pode responder: {}.", "nobody": "A NC Inovar ainda não registou quem pode responder nesta casa.", "may": "Podem aceitar pedidos: {}.",
            "ko": "Sem ligação à NC Inovar", "ko2": "A casa continua a funcionar. A ligação volta sozinha.", "wait": "A ligar à NC Inovar", "nocode": "Falta o código de ligação. Abra a configuração desta app, cole a linha criada no HA Manager e reinicie a app.", "conn": "Ligação ao HA Manager",
            "priv": "rede privada", "empty": "Ninguém ligado", "g_on": "Ligado", "g_wait": "A ligar", "g_you": "À espera de si", "g_ses": "Sessão aberta", "g_new": "Por ligar", "g_bad": ["NetBird parado", "Não responde", "Certificado diferente", "Código recusado"],
@@ -16,8 +17,9 @@ T = {
            "steps": ["NetBird ligado neste servidor", "O HA Manager responde", "O certificado é o esperado", "O código foi aceite"],
            "fix": ["A app NetBird não está ligada. Abra-a, confirme a chave de registo e inicie-a.", "O NetBird está ligado, mas o HA Manager não responde. Falta a regra “nc-clientes para nc-painel, 8450”, este servidor não está no grupo nc-clientes, ou o VPS está desligado.", "O certificado não corresponde ao código. O código é de outra instalação, ou alguém está no meio da ligação. Não continue sem perceber porquê.", "O código já foi usado, expirou ou está incompleto. Crie outro no HA Manager, cole-o na configuração e reinicie a app."]},
     "en": {"none": "Nobody is connected to your home", "none2": "NC Inovar monitors the system’s health. To enter, it must ask you first.", "ask": "{} requests access", "ask2": "Nobody enters without your answer.", "by": "Requested by {}.", "test": "Test request", "test2": "Tap Accept to confirm you receive our requests. Nothing is opened.",
-           "ai": "An AI assistant (Claude) will be used.", "ai_full": "It can change the system. A backup is made first.", "ai_read": "It can only look, not change anything.", "ai_data": "Data from your home is sent to that service.", "ai_now": "An AI assistant (Claude) is being used.", "for": "For", "yes": "Accept", "no": "Decline", "exp": "The request expires at {}.",
-           "open": "{} is in your home", "until": "Ends at {}.", "stop": "End now", "pre": "Pre-authorisation", "pre2": "Accepts requests without asking, within these limits. You can turn it off at any time.", "pre_on": "On until {}, sessions up to {}.", "pre_ai": "Includes AI assistant.", "days": "Valid for", "max": "Session up to", "day": "day", "dayz": "days", "inc": "Include AI assistant", "on": "Turn on", "off": "Turn off",
+           "ai1": "Authorise the AI assistant (Claude)?", "ai2": "NC Inovar wants to use an AI assistant to create automations in your home.", "ai3": ["It sees this home’s devices, automations and logs. That data is sent to Claude, by Anthropic.", "It does not see contacts or addresses.", "It does not switch or change anything. Automations are only saved after NC Inovar confirms them and you accept them."], "aih": "AI assistant (Claude)", "aion": "Authorised by {} until {}. It can see the devices, automations and logs.", "aioff": "Withdraw authorisation",
+           "sv_new": "Save a new automation?", "sv_ch": "Change an automation?", "sv2": "NC Inovar has already confirmed it. It was written with an AI assistant (Claude).", "sv_when": "When", "sv_does": "What it does", "sv_say": "Claude’s explanation", "h_new": "new automation", "h_ch": "automation changed", "for": "For", "yes": "Accept", "no": "Decline", "exp": "The request expires at {}.",
+           "open": "{} is in your home", "until": "Ends at {}.", "stop": "End now", "pre": "Pre-authorisation", "pre2": "Accepts requests without asking, within these limits. You can turn it off at any time.", "pre_on": "On until {}, sessions up to {}.", "pre_ai": "Includes saving automations that NC Inovar has already confirmed. Those that unlock, disarm or open doors always ask.", "days": "Valid for", "max": "Session up to", "day": "day", "dayz": "days", "on": "Turn on", "off": "Turn off",
            "only": "Only {} may answer.", "nobody": "NC Inovar has not registered who may answer in this home yet.", "may": "May accept requests: {}.",
            "ko": "Not connected to NC Inovar", "ko2": "The home keeps working. The connection returns by itself.", "wait": "Connecting to NC Inovar", "nocode": "The connection code is missing. Open this app’s configuration, paste the line created in HA Manager and restart the app.", "conn": "Connection to HA Manager",
            "priv": "private network", "empty": "Nobody connected", "g_on": "Connected", "g_wait": "Connecting", "g_you": "Waiting for you", "g_ses": "Session open", "g_new": "To connect", "g_bad": ["NetBird stopped", "Not responding", "Different certificate", "Code refused"],
@@ -26,6 +28,7 @@ T = {
            "hist": "Latest visits to your home", "hist0": "Nobody has entered yet.", "now": "now", "min": "{} min ago", "hr": "{} h ago", "dy": "{} days ago",
            "steps": ["NetBird connected on this server", "HA Manager responds", "The certificate is the expected one", "The code was accepted"],
            "fix": ["The NetBird app is not connected. Open it, check the setup key and start it.", "NetBird is connected, but HA Manager does not respond. The rule “nc-clientes to nc-painel, 8450” is missing, this server is not in the nc-clientes group, or the VPS is off.", "The certificate does not match the code. The code is from another installation, or someone is in the middle of the connection. Do not continue without knowing why.", "The code was already used, has expired or is incomplete. Create another in HA Manager, paste it in the configuration and restart the app."]}}
+AID = [1, 7, 30, 90]
 DUR = [15, 30, 60, 120, 240, 480, 720, 1440]
 # icons: Lucide, ISC licence
 IC = {"house": '<path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
@@ -42,6 +45,7 @@ CSS = """:root{color-scheme:light dark;--bg:#eef1f2;--sf:#fff;--ink:#13191c;--mu
 .two{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:20px;align-items:start}.two>div{display:grid;gap:20px;min-width:0}.h{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.h>:first-child{flex:1}
 label{display:block;font-weight:600;font-size:14px}label.k{display:flex;gap:10px;align-items:center}select{display:block;width:100%;margin-top:5px;font:inherit;min-height:44px;padding:8px 10px;border-radius:7px;border:1px solid var(--ln2);background:var(--sf);color:var(--ink)}input[type=checkbox]{width:20px;height:20px;accent-color:var(--or);margin:0;flex:none}
 button{min-height:44px;padding:8px 18px;border-radius:7px;border:1px solid var(--ln2);background:var(--sf);color:inherit;font:600 15px system-ui,"Segoe UI",Roboto,sans-serif;cursor:pointer;display:inline-flex;gap:8px;align-items:center;justify-content:center}button.p{background:var(--or);border-color:var(--or);color:#17120c}button.d{border-color:var(--cr);color:var(--crt)}button.s{min-height:38px;padding:6px 13px;font-size:14px}button.i{width:40px;min-height:40px;padding:0;border-color:transparent;background:none;color:var(--mut)}button[disabled]{opacity:.5;cursor:default}:focus-visible{outline:3px solid var(--or);outline-offset:2px}
+.fx{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 16px;margin:0}.fx dt{color:var(--mut)}.fx dd{margin:0;font-weight:600;overflow-wrap:anywhere}.bl{list-style:disc;padding-left:20px;display:grid;gap:4px}
 .a{display:grid;grid-template-columns:minmax(140px,220px) minmax(120px,auto) minmax(120px,auto);gap:10px;align-items:end;justify-content:start}.g{display:grid;grid-template-columns:1fr 1fr;gap:12px}.l a{color:inherit;font-weight:600;font-size:14px;text-decoration-color:var(--or);text-decoration-thickness:2px;text-underline-offset:4px}
 svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}.t{display:inline-flex;gap:6px;align-items:center;font-weight:600;font-size:13px;padding:3px 9px;border-radius:5px;white-space:nowrap}.t svg{width:15px;height:15px}.t.ok{background:var(--oks);color:var(--okt)}.t.wa{background:var(--was);color:var(--wat)}.t.cr{background:var(--crs);color:var(--crt)}
 ul,ol{list-style:none;margin:0;padding:0}.dv{margin:0 -18px}.dv li{display:flex;gap:10px;align-items:flex-start;padding:12px 14px 12px 18px;border-top:1px solid var(--ln)}.dv li>div{flex:1;min-width:0}.dv .t{margin-top:2px}.dv form{margin-top:-6px}.st li{padding:4px 0}.st .y{color:var(--okt)}.st .n{color:var(--crt);font-weight:600}.st .w{color:var(--mut)}
@@ -65,7 +69,7 @@ def ic(n):
     return f'<svg viewBox="0 0 24 24" aria-hidden="true">{IC[n]}</svg>'
 
 
-def page(lang, csrf, may, names, q, s, pre, linked, paired, diag, home="", ip="", devs=None, chk=None, hist=(), full=False, ver="", z=None):
+def page(lang, csrf, may, names, q, s, pre, ai, linked, paired, diag, home="", ip="", devs=None, chk=None, hist=(), full=False, ver="", z=None):
     en = not lang.lower().startswith("pt")
     t, e, g = T["en" if en else "pt"], html.escape, "en" if en else "pt"
     clock = lambda x: time.strftime("%H:%M" if x - time.time() < 72000 else "%d/%m %H:%M", time.localtime(x))  # noqa: E731
@@ -87,9 +91,9 @@ def page(lang, csrf, may, names, q, s, pre, linked, paired, diag, home="", ip=""
     x = s or q
     who, role = person(x) if x else ("", "")
     if s:
-        h1, h2 = t["open"].format(who), f"{e(s['subject'])}. {t['until'].format(clock(s['end']))}" + (f" {t['ai_now']}" if s["kind"] == "claude" else "")
+        h1, h2 = t["open"].format(who), f"{e(s['subject'])}. {t['until'].format(clock(s['end']))}"
     elif q:
-        h1, h2 = (t["test"], t["test2"]) if q["kind"] == "test" else (t["ask"].format(who), t["ask2"])
+        h1, h2 = (t["test"], t["test2"]) if q["kind"] == "test" else (t["ai1"], t["ai2"]) if q["kind"] == "ai" else (t["sv_new"] if q["new"] else t["sv_ch"], t["sv2"]) if q["kind"] == "save" else (t["ask"].format(who), t["ask2"])
     elif linked:
         h1, h2 = t["none"], t["none2"]
     else:
@@ -102,13 +106,23 @@ def page(lang, csrf, may, names, q, s, pre, linked, paired, diag, home="", ip=""
     # ---- request
     if q:
         b = ""
-        if q["kind"] != "test":
+        if q["kind"] == "ai":
+            b = "<ul class=bl>" + "".join(f"<li>{v}</li>" for v in t["ai3"]) + "</ul>"
+        elif q["kind"] == "save":
+            rows = [(t["sv_when"], e(q["when"][g]))] if q["when"][g] else []
+            if not rows and q["say"]:
+                rows = [(t["sv_say"], e(q["say"]))]
+            rows.append((t["sv_does"], "<br>".join(e(v[:1].upper() + v[1:]) for v in q["tell"][g])))
+            b = f"<h2>{e(q['subject'])}</h2><dl class=fx>" + "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in rows) + "</dl>"
+        elif q["kind"] != "test":
             b = f"<div><h2>{e(q['subject'])}</h2>" + (f"<p>{e(q['reason'])}</p>" if q["reason"] else "") + "</div>"
         b += f"<p class=m>{t['by'].format(who + (', ' + role if role else ''))} {t['exp'].format(clock(q['exp']))}</p>"
-        if q["kind"] == "claude":
-            b += f"<p>{t['ai']} {t['ai_full'] if q['mode'] == 'full' else t['ai_read']} {t['ai_data']}</p>"
         if may:
-            d = "" if q["kind"] == "test" else f"<label>{t['for']}<select name=min>{opts(q['minutes'], 240 if q['kind'] == 'claude' else 1440)}</select></label>"
+            d = ""
+            if q["kind"] == "remote":
+                d = f"<label>{t['for']}<select name=min>{opts(q['minutes'], 1440)}</select></label>"
+            elif q["kind"] == "ai":
+                d = f"<label>{t['for']}<select name=min>" + "".join(f"<option value={n}{' selected' if n == q['days'] else ''}>{n} {t['day'] if n == 1 else t['dayz']}</option>" for n in sorted({*[n for n in AID if n <= q["days"]], q["days"]})) + "</select></label>"
             b += f"<form method=post action=reply class=a>{hid(id=q['id'])}{d}<button name=do value=no>{t['no']}</button><button class=p name=do value=ok>{t['yes']}</button></form>"
         else:
             b += only
@@ -161,15 +175,18 @@ def page(lang, csrf, may, names, q, s, pre, linked, paired, diag, home="", ip=""
         b += f"<p class=l><a href='{'./' if full else './?todos=1'}'>{t['few'] if full else t['all'].format(len(devs))}</a></p>"
         left.append(f"<section class=c>{b}</section>")
 
-    # ---- pre-authorisation, visits
+    # ---- AI assistant, pre-authorisation, visits
+    if ai:
+        off = f"<form method=post action=reply>{hid()}<button name=do value=noai>{t['aioff']}</button></form>" if may else ""
+        right.append(f"<section class=c><h2>{t['aih']}</h2><p>{t['aion'].format(e(ai['by']), time.strftime('%d/%m/%Y', time.localtime(ai['until'])))}</p>{off}</section>")
     if may:
         if pre:
-            right.append(f"<section class=c><h2>{t['pre']}</h2><p>{t['pre_on'].format(clock(pre['until']), dur(pre['max']))} {t['pre_ai'] if pre['ai'] else ''}</p><form method=post action=reply>{hid()}<button name=do value=nopre>{t['off']}</button></form></section>")
+            right.append(f"<section class=c><h2>{t['pre']}</h2><p>{t['pre_on'].format(clock(pre['until']), dur(pre['max']))} {t['pre_ai'] if pre['save'] else ''}</p><form method=post action=reply>{hid()}<button name=do value=nopre>{t['off']}</button></form></section>")
         else:
             days = "".join(f"<option value={d}>{d} {t['day'] if d == 1 else t['dayz']}</option>" for d in (1, 3, 7))
-            right.append(f"<section class=c><h2>{t['pre']}</h2><p class=m>{t['pre2']}</p><details><summary>{t['on']}</summary><form method=post action=reply>{hid()}<div class=g><label>{t['days']}<select name=days>{days}</select></label><label>{t['max']}<select name=max>{opts(120, 1440)}</select></label></div><label class=k><input type=checkbox name=ai value=1>{t['inc']}</label><div><button class=p name=do value=pre>{t['on']}</button></div></form></details></section>")
+            right.append(f"<section class=c><h2>{t['pre']}</h2><p class=m>{t['pre2']} {t['pre_ai']}</p><details><summary>{t['on']}</summary><form method=post action=reply>{hid()}<div class=g><label>{t['days']}<select name=days>{days}</select></label><label>{t['max']}<select name=max>{opts(120, 1440)}</select></label></div><div><button class=p name=do value=pre>{t['on']}</button></div></form></details></section>")
     if paired:
-        v = "".join(f"<li><div><b>{person(h)[0]}</b>{', ' + person(h)[1] if person(h)[1] else ''}<p class=m>{e(h['subject'])}, {dur(max(1, round((h['end'] - h['t']) / 60)))}</p></div><span class=m>{ago(h['end'])}</span></li>" for h in list(hist)[:4])
+        v = "".join(f"<li><div><b>{person(h)[0]}</b>{', ' + person(h)[1] if person(h)[1] else ''}<p class=m>{e(h['subject'])}, {(t['h_new'] if h.get('new') else t['h_ch']) if h['kind'] == 'save' else dur(max(1, round((h['end'] - h['t']) / 60)))}</p></div><span class=m>{ago(h['end'])}</span></li>" for h in list(hist)[:4])
         right.append(f"<section class=c><h2>{t['hist']}</h2>" + (f"<ul class=dv>{v}</ul>" if v else f"<p class=m>{t['hist0']}</p>") + "</section>")
     right.append(f"<p class=m>NC Inovar Agente {e(ver)}. {t['may'].format(e(', '.join(names))) if names else t['nobody'] if paired else ''}</p>")
     out.append(f"<div class=two><div>{''.join(left)}</div><div>{''.join(right)}</div></div>" if left else "".join(right))
