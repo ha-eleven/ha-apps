@@ -1,0 +1,4 @@
+configuration:
+  codigo:
+    name: Connection code
+    description: Line created in HA Manager. It works once, for 15 minutes. Paste all of it, save and restart the app.
