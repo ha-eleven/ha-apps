@@ -1,4 +1,0 @@
-configuration:
-  codigo:
-    name: Código de ligação
-    description: Linha criada no HA Manager. Serve uma vez, durante 15 minutos. Cole-a completa, guarde e reinicie a app.
