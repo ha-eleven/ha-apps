@@ -15,13 +15,16 @@ Liga este Home Assistant ao **NC Inovar - HA Manager**, através do NetBird. A a
 Abra **NC Inovar** na barra lateral.
 
 - **Pedidos.** Quando a NC Inovar precisa de entrar na casa, aparece um pedido. Escolha **Aceitar** ou **Recusar**. O acesso termina sozinho à hora indicada e pode ser terminado antes, no mesmo sítio.
-- **Falar com a NC Inovar.** Qualquer pessoa que abre esta página pode escrever. Cada problema fica num caso, com número.
-- **Apps e integrações** e **Pessoas.** Só o Dono vê estes separadores.
+- **Falar com a NC Inovar.** Qualquer pessoa que abre esta página pode escrever. Cada problema fica num caso, com número. Um caso fechado pode ser reaberto durante 7 dias, em **Não ficou resolvido**.
+- **Conversas anteriores.** Um Dono pode apagar uma conversa fechada, ou todas. Desaparecem desta página para todos na casa. A NC Inovar guarda a cópia dela até à data que a página mostra.
+- **Instalar e apagar.** É a NC Inovar que o faz, no HA Manager, e só depois de um Dono aceitar aqui.
 
 | Papel | Pode |
 |---|---|
-| Dono | Tudo o que está nesta página. Precisa de uma conta de administrador no Home Assistant |
-| Morador | Falar no chat e, se o Dono deixar, aceitar acessos e automações |
+| Dono | Tudo o que está nesta página: aceitar todos os pedidos, apagar conversas fechadas e limpar a lista de entradas. Precisa de uma conta de administrador no Home Assistant |
+| Morador | Falar no chat e, se foi escolhido, aceitar acessos e automações |
+
+Os papéis são escolhidos pela NC Inovar no HA Manager, com a pessoa da casa. As pessoas da casa são avisadas quando mudam.
 
 ## O que a app permite ao HA Manager
 

@@ -1,5 +1,5 @@
 name: NC Inovar Agente
-version: "1.4.0"
+version: "1.5.0"
 slug: nc_inovar_agent
 description: Liga este Home Assistant ao NC Inovar - HA Manager. O cliente aprova aqui cada acesso à casa e fala com o suporte.
 url: https://github.com/ha-eleven/ha-apps

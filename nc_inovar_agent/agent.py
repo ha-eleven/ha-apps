@@ -31,7 +31,7 @@ from devices import devices, ts
 from panel import dur, page
 from zigbee import Zigbee
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 E = os.environ.get
 DATA = Path(E("AGENT_DATA", "/data"))
 SUP = E("AGENT_SUPERVISOR", "http://supervisor")
@@ -289,7 +289,7 @@ class Agent:
         self.list: tuple = (0.0, [])  # devices for the page and for the checks
         self.dkeep = load("devices.json", {})
         self.chk: dict = {"run": False, "t": 0.0, "res": {}}
-        self.talk = {"view": {"case": None, "past": [], "days": 365}, "pend": [], "seen": {}, **load("support.json", {})}
+        self.talk = {"view": {"case": None, "past": [], "days": 365}, "pend": [], "seen": {}, "hid": [], **load("support.json", {})}
         self.did = load("did.json", [])
         self.job: dict | None = None  # installing or deleting something now
         self.last: dict | None = None  # how the last one ended
@@ -851,6 +851,9 @@ class Agent:
         self.talk["view"] = {"days": int(v["days"]), "case": c and {"n": int(c["n"]), "st": str(c["st"])[:10], "by": c.get("by") and str(c["by"])[:100], "ms": [cut(m) for m in c["ms"][-300:]]},
                              "past": [{"n": int(x["n"]), "t": float(x["t"]), "s": str(x["s"])[:200], "r": {i: str(x["r"][i])[:1000] for i in ("pt", "en")}, "rec": bool(x.get("rec")), "ms": [cut(m) for m in x["ms"][-300:]]} for x in v["past"][:60]]}
         have = {m["id"] for x in [self.talk["view"]["case"], *self.talk["view"]["past"]] if x for m in x["ms"]}
+        # deleted on this page: stays deleted here, even before HA Manager knows. A case that is open again is shown again.
+        self.talk["hid"] = [n for n in self.talk["hid"] if not c or n != int(c["n"])][-300:]
+        self.talk["view"]["past"] = [x for x in self.talk["view"]["past"] if x["n"] not in self.talk["hid"]]
         self.talk["pend"] = [m for m in self.talk["pend"] if m["id"] not in have]
         store("support.json", self.talk)
         y = a.get("say")
@@ -965,7 +968,7 @@ class Agent:
         if k == "del" and (not x["in"] or x.get("lock")):
             raise Failed(f"“{x['n']}” já não está instalado" if not x["in"] else f"“{x['n']}” está protegida: é a ligação à NC Inovar", "changed")
 
-    async def op_cat(self, a):  # also used by the page of the home
+    async def op_cat(self, a):
         """One page of what can be installed in this home."""
         ty = str(a["ty"])
         if a.get("reload"):
@@ -1090,14 +1093,6 @@ class Agent:
             await self.ha.core("DELETE", f"/api/config/config_entries/entry/{e}", timeout=120)
         if j["ty"] == "mkt":
             await self.ha.call("marketplace/repository/uninstall", 300, repository=j["it"])
-
-    async def restart(self, who, role):
-        c = await self.ha.core("POST", "/api/config/core/check_config", timeout=120)
-        if c.get("result") != "valid":
-            raise Failed("A configuração tem erros e o Home Assistant não voltaria a arrancar. Fale com a NC Inovar.")
-        self.past(who, role, "Reiniciou o Home Assistant", "Restarted Home Assistant")
-        await self.event("rst", who=who)
-        self.task(self.ha.service("homeassistant", "restart", wait=60))
 
     # ---------- requests and sessions
     async def op_ask(self, a):
@@ -1625,14 +1620,14 @@ class Agent:
         req = q and {**{k: q.get(k) for k in ("id", "kind", "subject", "reason", "who", "role", "minutes", "days", "exp", "new", "when", "say", "tell", "x", "dep", "src", "ty")}, "can": own if q["kind"] in BIG else may, "names": [self.names[i] for i in (self.owners() if q["kind"] in BIG else self.may()) if i in self.names]}
         ses = s and {"kind": s["kind"], "who": s["who"], "role": s.get("role"), "subject": s["subject"], "end": s["end"]}
         return {"me": {"id": uid, "n": self.names.get(uid, ""), "own": own, "may": may}, "home": self.home(), "ip": netbird_ip(), "ver": VERSION, "on": bool(self.ws), "paired": bool(self.st.get("client")), "diag": self.diag, "ready": self.ha.ready.is_set(), "req": req, "ses": ses, "pre": self.pre_now(), "ai": self.ai_now(),
-                "did": [{"x": d["x"], "t": d["t"], "un": bool(d.get("un"))} for d in self.did[:5]], "hist": self.st["hist"][:5], "clr": self.st.get("clr"), "job": self.job, "last": self.last if own and self.last and time.time() - self.last["t"] < 600 else None, "rst": self.st.get("rst") or [],
+                "did": [{"x": d["x"], "t": d["t"], "un": bool(d.get("un"))} for d in self.did[:5]], "hist": self.st["hist"][:5], "clr": self.st.get("clr"), "job": self.job, "last": self.last if own and self.last and time.time() - self.last["t"] < 600 else None,
                 "chat": {"on": bool(self.st.get("srv")), "case": v["case"] and {k: v["case"][k] for k in ("n", "st", "by")}, "ms": ms, "past": v["past"], "days": v["days"], "new": sum(m["k"] == "n" and m["t"] > seen for m in ms), "seen": seen},
-                "people": [{"id": i, "n": n, "adm": i in self.adm, "own": i in self.owners(), "ok": i in self.may()} for i, n in sorted(self.names.items(), key=lambda x: x[1].lower())] if own else None, "may": [self.names[i] for i in self.may() if i in self.names]}
+                "mays": [{"n": self.names[i], "own": i in self.owners()} for i in self.may() if i in self.names]}
 
     async def page_act(self, do, a, uid, name):
         """What a person of the home does on the page. The name and the role never come from the page."""
         own, role = uid in self.owners(), self.role(uid)
-        if do in ("inst", "del", "rst", "role", "clr") and not own:
+        if do in ("clr", "hide") and not own:
             raise Failed("Só um Dono pode fazer isto.")
         if do in ("ok", "no"):
             if not await self.answer(uid, do == "ok", str(a.get("id")), int(a["n"]) if a.get("n") else None):
@@ -1693,35 +1688,16 @@ class Agent:
             self.st["hist"], self.st["clr"] = [], {"by": name, "t": time.time()}
             self.save()
             await self.event("clr", who=name)
-        elif do == "role":
-            i, el = str(a["uid"]), await self.eligible()
-            if i not in el:
-                raise Failed("Esta pessoa já não existe.")
-            o, w = [x for x in self.owners() if x != i], [x for x in self.may() if x != i]
-            if a.get("own"):
-                if i not in self.adm:
-                    raise Failed("Um Dono precisa de uma conta de administrador no Home Assistant.")
-                o.append(i)
-            elif not o:
-                raise Failed("Tem de ficar pelo menos um Dono.")
-            if a.get("ok") or a.get("own"):
-                w.append(i)
-            was = (i in self.owners(), i in self.may())
-            await self.roles(o, w)
-            if was != (i in self.owners(), i in self.may()):
-                await self.event("role", who=name, n=el[i], own=i in self.owners(), ok=i in self.may())
-            await self.people()
-        elif do in ("inst", "del"):
-            ty = str(a["ty"])
-            x = await self.one(ty, str(a["it"]))
-            self.fits(do, x)
-            if ty == "int" and do == "inst":
-                raise Failed("As integrações juntam-se na página do Home Assistant.")
-            if x.get("dep") and do == "del" and not a.get("sure"):
-                raise Failed("Confirme que percebe o que deixa de funcionar.")
-            self.begin({"jid": secrets.token_hex(8), "k": do, "ty": ty, "it": x["id"], "n": x["n"], "who": name, "role": role, "by": name, "home": True})
-        elif do == "rst":
-            await self.restart(name, role)
+        elif do == "hide":
+            have = {x["n"] for x in self.talk["view"]["past"]}
+            ns = [int(n) for n in (a["all"] if "all" in a else [a["n"]])][:60]
+            ns = [n for n in ns if n in have]
+            if not ns:
+                raise Failed("Esta conversa já não está aqui.")
+            self.talk["hid"] = [*self.talk["hid"], *ns][-300:]
+            self.talk["view"]["past"] = [x for x in self.talk["view"]["past"] if x["n"] not in ns]
+            store("support.json", self.talk)
+            await self.event("hid", ns=ns, who=name)
         else:
             raise Failed("Pedido inválido")
 
@@ -1749,15 +1725,6 @@ class Agent:
                 return web.Response(status=204, headers={"Cache-Control": "no-store"})
             return web.json_response({**v, "h": h, "now": time.time()}, dumps=lambda x: json.dumps(x, ensure_ascii=False, default=str), headers={"Cache-Control": "no-store"})
 
-        async def cat(req):
-            await self.eligible()
-            if person(req) not in self.owners():
-                raise web.HTTPForbidden()
-            try:
-                return web.json_response(await self.op_cat({k: req.query.get(k) for k in ("ty", "find", "cat", "st", "off", "lim", "reload")}), headers={"Cache-Control": "no-store"})
-            except (Failed, ValueError, KeyError) as e:
-                return web.json_response({"e": str(e)}, status=409)
-
         async def act(req):
             uid = person(req)
             if not uid or not secrets.compare_digest(req.headers.get("X-NC", ""), self.csrf):
@@ -1775,7 +1742,7 @@ class Agent:
                 return web.json_response({"e": "Pedido inválido"}, status=400)
 
         app = web.Application(middlewares=[ingress_only], client_max_size=20000)
-        app.add_routes([web.get("/", show), web.get("/api/state", state), web.get("/api/cat", cat), web.post("/api/do", act)])
+        app.add_routes([web.get("/", show), web.get("/api/state", state), web.post("/api/do", act)])
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         port = int(E("AGENT_WEB_PORT") or 0)

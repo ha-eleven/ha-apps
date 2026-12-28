@@ -127,8 +127,8 @@ def devices(states, ents, devs, areas, entries, prev, now, z=None, started=None)
         plat = sorted(plats - SKIP_PLATFORMS)[0]
         net = "Zigbee" if ieee or plat == "zha" else "MQTT" if plat == "mqtt" else plat
         entry = dom_state.get(d.get("primary_config_entry") or (d["config_entries"] or [None])[0], {})
-        out.append({"id": d["id"], "name": d.get("name_by_user") or d.get("name") or "?", "area": an.get(d.get("area_id"), ""), "ty": dev_type(es, st), "bat": bat, "net": net, "s": "off" if off else "ok", "since": since, "last": iso(last), "sys": dead or bool(entry) and entry.get("state") != "loaded", "ents": [e["entity_id"] for e in es],
-                    "src": "z2m" if said is not None else "ha", "ieee": ieee if q else None, "sleepy": q["b"] if q else bat is not None, "back": back})
+        out.append({"id": d["id"], "name": d.get("name_by_user") or d.get("name") or "?", "area": an.get(d.get("area_id") or next((e["area_id"] for e in main if e.get("area_id")), None), ""), "ty": dev_type(es, st), "bat": bat, "net": net, "s": "off" if off else "ok", "since": since, "last": iso(last), "sys": dead or bool(entry) and entry.get("state") != "loaded", "ents": [e["entity_id"] for e in es],
+                    "seen": bool(q and q.get("t")), "src": "z2m" if said is not None else "ha", "ieee": ieee if q else None, "sleepy": q["b"] if q else bat is not None, "back": back})
     # many devices of the same connection down at once: the cause is the connection, not each device.
     # When Zigbee2MQTT works and says which ones are silent, they are silent one by one.
     for net in {x["net"] for x in out}:

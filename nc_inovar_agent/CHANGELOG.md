@@ -1,3 +1,12 @@
+# 1.5.0
+
+- A página passa a ter um só ecrã. “Apps e integrações” e “Pessoas” saíram: a NC Inovar trata disso no HA Manager, e um Dono continua a ter de aceitar cada instalação.
+- O Dono pode apagar uma conversa fechada, ou todas. Desaparece desta página para todos na casa. A NC Inovar guarda a cópia dela durante o prazo que a página indica.
+- “Não ficou resolvido” volta a abrir um caso fechado há menos de 7 dias.
+- A página mostra o progresso do que está a ser instalado ou apagado, e quem pode aceitar pedidos.
+
+Precisa do HA Manager 1.6.0. Actualize primeiro o HA Manager. Não é preciso um código de ligação novo.
+
 # 1.4.0
 
 - Página nova, que se actualiza sozinha: Início, Apps e integrações, Pessoas. Tem um botão “Actualizar” e diz quando foi lida.
